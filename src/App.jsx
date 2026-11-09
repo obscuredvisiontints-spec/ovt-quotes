@@ -83,6 +83,64 @@ function mergePresets(persisted, defaults) {
 
 const DEFAULT_ROLL_WIDTHS = [36, 48, 60, 72];
 
+// A full roll of film is 100' of linear length.
+const ROLL_LENGTH_IN = 1200;
+// When a piece is wider than the widest roll, it gets covered with side-by-side
+// strips that overlap by this much at each seam.
+const SPLICE_OVERLAP_IN = 1;
+
+// Pieces whose shorter side is still wider than the roll can't be cut in one
+// pull — they need a splice. Direction matters for these (the long side has to
+// run along the roll, with strips side by side across it), so they're broken
+// into strips with a locked orientation instead of being free to rotate like
+// everything else.
+function expandSplicePieces(rawPieces, rollWidth, crossBuffer, rollBuffer) {
+  const out = [];
+  rawPieces.forEach((p) => {
+    const shortSide = Math.min(p.width, p.height);
+    const longSide = Math.max(p.width, p.height);
+    if (shortSide + crossBuffer <= rollWidth) {
+      out.push(p);
+      return;
+    }
+    let needed = shortSide + crossBuffer;
+    const strips = [];
+    while (needed > rollWidth) {
+      strips.push(rollWidth);
+      needed = needed - rollWidth + SPLICE_OVERLAP_IN;
+    }
+    strips.push(needed);
+    strips.forEach((stripWidth, k) => {
+      out.push({
+        ...p,
+        id: `${p.id}-s${k + 1}`,
+        label: `${p.label} (splice ${k + 1}/${strips.length})`,
+        width: stripWidth,
+        height: longSide,
+        isSplice: true,
+        lockOrientation: true,
+      });
+    });
+  });
+  return out;
+}
+
+// Divides the finished cuts across physical 100' rolls: fill Roll 1 as full as
+// possible, and whatever doesn't fit moves on to Roll 2, and so on.
+function splitIntoRolls(shelves, kerf) {
+  const rolls = [];
+  shelves.forEach((shelf) => {
+    let target = rolls.find((r) => r.used + shelf.height + (r.shelves.length > 0 ? kerf : 0) <= ROLL_LENGTH_IN);
+    if (!target) {
+      target = { shelves: [], used: 0 };
+      rolls.push(target);
+    }
+    target.used += shelf.height + (target.shelves.length > 0 ? kerf : 0);
+    target.shelves.push(shelf);
+  });
+  return rolls.map((r) => ({ ...r, unused: Math.max(ROLL_LENGTH_IN - r.used, 0) }));
+}
+
 // First-Fit Decreasing Height shelf packing: pieces already have {cross, length} in inches
 // (cross = dimension that must sit under the roll width, length = dimension pulled along the roll).
 // Professional cut-optimization software (OptiCutter included) allows a piece
@@ -92,52 +150,79 @@ const DEFAULT_ROLL_WIDTHS = [36, 48, 60, 72];
 // The old version locked every piece into one fixed orientation before
 // packing even started, which is exactly what caused pieces that could fit
 // sideways on the current cut to force a wasteful new one instead.
-function packShelves(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer) {
-  const withOrientations = rawPieces.map((p) => {
+function packShelves(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer, opts = {}) {
+  const { sortBy = "maxdim", newShelf = "short", grow = true } = opts;
+  const withOrientations = expandSplicePieces(rawPieces, rollWidth, crossBuffer, rollBuffer).map((p) => {
+    if (p.lockOrientation) {
+      // Spliced strip: direction is fixed — strip width across, long side along the roll.
+      return { ...p, orientations: [{ cross: p.width, length: p.height + rollBuffer }] };
+    }
     const optA = { cross: p.width + crossBuffer, length: p.height + rollBuffer };
     const optB = { cross: p.height + crossBuffer, length: p.width + rollBuffer };
     let orientations = p.width !== p.height ? [optA, optB] : [optA];
     orientations = orientations.filter((o) => o.cross <= rollWidth);
-    if (orientations.length === 0) {
-      // Oversized even in its best orientation — keep whichever is
-      // least-bad so it still shows up in the layout instead of vanishing.
-      orientations = [optA.cross <= optB.cross ? optA : optB];
-    }
+    if (orientations.length === 0) orientations = [optA.cross <= optB.cross ? optA : optB];
     return { ...p, orientations };
   });
 
   // Largest pieces first (classic decreasing-size heuristic) — this ordering
   // stays sound regardless of which orientation a piece ultimately uses.
-  const sorted = [...withOrientations].sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height));
+  const sortKey = (p) =>
+    sortBy === "area" ? p.width * p.height : sortBy === "mindim" ? Math.min(p.width, p.height) : Math.max(p.width, p.height);
+  const sorted = [...withOrientations].sort((a, b) => sortKey(b) - sortKey(a));
 
   const shelves = [];
   sorted.forEach((p) => {
+    // Where this piece costs the least extra film: tucking it into an existing
+    // cut costs nothing if it's no longer than that cut, or just the
+    // difference if it makes the cut a bit longer. Starting a fresh cut costs
+    // the piece's full length. Whichever is cheapest wins, with the tightest
+    // fit on width breaking ties.
     let best = null;
     shelves.forEach((shelf) => {
       p.orientations.forEach((orientation) => {
         const addWidth = (shelf.pieces.length > 0 ? kerf : 0) + orientation.cross;
-        // A piece can join an existing cut in either orientation as long as
-        // it fits the remaining width AND doesn't need more length than
-        // that cut already provides.
-        if (shelf.remaining >= addWidth && orientation.length <= shelf.height) {
+        if (shelf.remaining >= addWidth && (grow || orientation.length <= shelf.height)) {
+          const cost = Math.max(0, orientation.length - shelf.height);
           const leftover = shelf.remaining - addWidth;
-          if (!best || leftover < best.leftover) best = { shelf, orientation, leftover, addWidth };
+          if (!best || cost < best.cost - 1e-6 || (Math.abs(cost - best.cost) < 1e-6 && leftover < best.leftover)) {
+            best = { shelf, orientation, cost, leftover, addWidth };
+          }
         }
       });
     });
-    if (best) {
+    const freshOrientation = p.orientations.reduce(
+      (pick, o) => (newShelf === "long" ? (o.length > pick.length ? o : pick) : (o.length < pick.length ? o : pick)),
+      p.orientations[0]
+    );
+    if (best && best.cost <= freshOrientation.length + kerf) {
       best.shelf.pieces.push({ ...p, cross: best.orientation.cross, length: best.orientation.length });
       best.shelf.remaining -= best.addWidth;
+      best.shelf.height = Math.max(best.shelf.height, best.orientation.length);
     } else {
-      // No existing cut works — starting a new one. Pick whichever
-      // orientation keeps that new cut as short as possible.
-      const orientation = p.orientations.reduce((min, o) => (o.length < min.length ? o : min), p.orientations[0]);
-      shelves.push({ height: orientation.length, remaining: rollWidth - orientation.cross, pieces: [{ ...p, cross: orientation.cross, length: orientation.length }] });
+      shelves.push({ height: freshOrientation.length, remaining: rollWidth - freshOrientation.cross, pieces: [{ ...p, cross: freshOrientation.cross, length: freshOrientation.length }] });
     }
   });
 
   const totalLength = shelves.reduce((s, sh, idx) => s + sh.height + (idx > 0 ? kerf : 0), 0);
   return { shelves, totalLength };
+}
+
+// No single packing rule wins every time, so — like a real cut optimizer —
+// try several (different piece orderings, and starting new cuts either with
+// the piece laid short-side-along or long-side-along the roll) and keep
+// whichever uses the least film.
+function packBest(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer) {
+  let best = null;
+  ["maxdim", "area", "mindim"].forEach((sortBy) => {
+    ["short", "long"].forEach((newShelf) => {
+      [true, false].forEach((grow) => {
+        const r = packShelves(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer, { sortBy, newShelf, grow });
+        if (!best || r.totalLength < best.totalLength - 0.001) best = r;
+      });
+    });
+  });
+  return best;
 }
 
 function addOnLineTotal(line) {
@@ -305,9 +390,19 @@ function WindowRow({ w, idx, filmPresets, addOnPresets, onUpdate, onRemove, onDu
         )}
       </div>
 
-      <div className="flex justify-between mt-1.5 text-xs" style={{ color: STEEL }}>
-        <span>{sqft.toFixed(2)} sq ft &times; {money(rate)}/sq ft{addOnsTotal > 0 ? ` + ${money(addOnsTotal)} add-ons` : ""}</span>
-        <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700, color: INK }}>{money(total)}</span>
+      <div className="mt-2 pt-2 space-y-1 text-xs" style={{ borderTop: "1px solid #f3f4f6", color: STEEL }}>
+        <div className="flex justify-between">
+          <span>Film &middot; {sqft.toFixed(2)} sq ft &times; {money(rate)}</span>
+          <span style={{ fontFamily: "ui-monospace, monospace" }}>{money(filmTotal)}</span>
+        </div>
+        <div className="flex justify-between">
+          <span>Caulking / add-ons</span>
+          <span style={{ fontFamily: "ui-monospace, monospace" }}>{money(addOnsTotal)}</span>
+        </div>
+        <div className="flex justify-between text-sm" style={{ color: INK, fontWeight: 800 }}>
+          <span>Window total</span>
+          <span style={{ fontFamily: "ui-monospace, monospace" }}>{money(total)}</span>
+        </div>
       </div>
     </div>
   );
@@ -412,72 +507,168 @@ function RoomCard({ room, filmPresets, addOnPresets, onRename, onRemoveRoom, onA
   );
 }
 
-function CutLayoutView({ group }) {
-  const containerWidth = 280;
-  const scale = containerWidth / group.chosenWidth;
+const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6];
+
+// One physical 100' roll: the cut diagram (zoomable, tap a piece to mark it as
+// cut) plus the written list of cuts underneath, where the tapped piece gets
+// boxed so you can see exactly which window it is.
+function RollView({ roll, rollNumber, rollWidth, cutMarks, onToggleCut, selectedId, onSelect }) {
+  const [zoomIdx, setZoomIdx] = useState(0);
+  const zoom = ZOOM_STEPS[zoomIdx];
+  const diagramWidth = 280 * zoom;
+  const scale = diagramWidth / rollWidth;
+  const allPieces = roll.shelves.flatMap((sh) => sh.pieces);
+  const cutCount = allPieces.filter((p) => cutMarks[p.id]).length;
+  const selectedPiece = allPieces.find((p) => p.id === selectedId);
+  const unusedBlockHeight = Math.min(Math.max(roll.unused * scale, 28), 70);
+
   return (
-    <div className="mt-2">
-      <div style={{ width: containerWidth, maxHeight: 420, overflowY: "auto", border: `2px solid ${INK}`, borderRadius: 4 }}>
-        {group.shelves.map((shelf, si) => {
-          const unused = Math.max(shelf.remaining, 0);
-          return (
-            <div
-              key={si}
-              style={{ display: "flex", width: containerWidth, height: Math.max(shelf.height * scale, 16), borderBottom: si < group.shelves.length - 1 ? "1px dashed #999" : "none" }}
-            >
-              {shelf.pieces.map((p, pi) => (
-                <div
-                  key={p.id}
-                  title={`${p.label}: ${p.width.toFixed(1)}\u00d7${p.height.toFixed(1)}"`}
-                  style={{
-                    width: Math.max(p.cross * scale, 4),
-                    flexShrink: 0,
-                    height: "100%",
-                    background: pi % 2 === 0 ? "#e6fffe" : "#d4f7f6",
-                    borderRight: "1px solid #999",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 9,
-                    textAlign: "center",
-                    color: GRAPHITE,
-                    overflow: "hidden",
-                  }}
-                >
-                  {p.width.toFixed(0)}&times;{p.height.toFixed(0)}
-                </div>
-              ))}
-              {unused > 0.5 && (
-                <div
-                  title={`${unused.toFixed(1)}" unused on this cut`}
-                  style={{
-                    width: Math.max(unused * scale, 3),
-                    flexShrink: 0,
-                    height: "100%",
-                    background: "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 5px, #e5e7eb 5px, #e5e7eb 10px)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 8,
-                    color: "#9ca3af",
-                    overflow: "hidden",
-                  }}
-                >
-                  {unused >= 6 ? `${unused.toFixed(0)}"` : ""}
-                </div>
-              )}
-            </div>
-          );
-        })}
+    <div style={{ border: "1px solid #e5e7eb", borderRadius: 6 }} className="p-2.5">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <div className="text-sm font-bold">Roll {rollNumber}</div>
+          <div className="text-xs" style={{ color: STEEL }}>
+            {rollWidth}" wide &middot; {feetInches(roll.used)} used of 100' &middot; {feetInches(roll.unused)} left
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <button onClick={() => setZoomIdx((i) => Math.max(0, i - 1))} disabled={zoomIdx === 0} className="w-8 h-8 rounded text-base font-bold" style={{ border: `1px solid ${TEAL}`, color: TEAL_DEEP, background: "#fff", opacity: zoomIdx === 0 ? 0.4 : 1 }} title="Zoom out">&minus;</button>
+          <span className="text-xs font-semibold text-center" style={{ minWidth: 30, color: STEEL }}>{zoom}&times;</span>
+          <button onClick={() => setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1))} disabled={zoomIdx === ZOOM_STEPS.length - 1} className="w-8 h-8 rounded text-base font-bold" style={{ border: `1px solid ${TEAL}`, color: TEAL_DEEP, background: "#fff", opacity: zoomIdx === ZOOM_STEPS.length - 1 ? 0.4 : 1 }} title="Zoom in">+</button>
+        </div>
       </div>
-      <div className="mt-2 space-y-1">
-        {group.shelves.map((shelf, si) => (
+      <div className="text-xs mt-1" style={{ color: STEEL }}>
+        {cutCount} of {allPieces.length} pieces cut &middot; tap a piece to mark it cut
+      </div>
+
+      <div
+        onClick={() => onSelect(null)}
+        style={{ width: zoom === 1 ? diagramWidth + 4 : "100%", maxHeight: 460, overflow: "auto", border: `2px solid ${INK}`, borderRadius: 4, marginTop: 8, touchAction: "pan-x pan-y" }}
+      >
+        <div style={{ width: diagramWidth }}>
+          {roll.shelves.map((shelf, si) => {
+            const unused = Math.max(shelf.remaining, 0);
+            return (
+              <div key={si} style={{ display: "flex", width: diagramWidth, height: Math.max(shelf.height * scale, 18), borderBottom: "1px dashed #999" }}>
+                {shelf.pieces.map((p, pi) => {
+                  const isCut = !!cutMarks[p.id];
+                  const isSelected = p.id === selectedId;
+                  return (
+                    <div
+                      key={p.id}
+                      onClick={(e) => { e.stopPropagation(); onToggleCut(p.id); onSelect(p.id); }}
+                      title={`${p.label}: ${p.width.toFixed(1)}\u00d7${p.height.toFixed(1)}"`}
+                      style={{
+                        position: "relative",
+                        width: Math.max(p.cross * scale, 4),
+                        flexShrink: 0,
+                        height: "100%",
+                        cursor: "pointer",
+                        background: isCut ? "#e5e7eb" : p.isSplice ? "#fff4d6" : pi % 2 === 0 ? "#e6fffe" : "#d4f7f6",
+                        borderRight: "1px solid #999",
+                        boxShadow: isSelected ? `inset 0 0 0 3px ${TEAL_DEEP}` : p.isSplice ? "inset 0 0 0 2px #f59e0b" : "none",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: Math.min(8 + zoom * 2, 15),
+                        textAlign: "center",
+                        color: isCut ? "#9ca3af" : GRAPHITE,
+                        overflow: "hidden",
+                      }}
+                    >
+                      {p.width.toFixed(0)}&times;{p.height.toFixed(0)}
+                      {isCut && (
+                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
+                          <line x1="0" y1="0" x2="100" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+                          <line x1="100" y1="0" x2="0" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+                        </svg>
+                      )}
+                    </div>
+                  );
+                })}
+                {unused > 0.5 && (
+                  <div
+                    title={`${unused.toFixed(1)}" unused on this cut`}
+                    style={{
+                      width: Math.max(unused * scale, 3),
+                      flexShrink: 0,
+                      height: "100%",
+                      background: "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 5px, #e5e7eb 5px, #e5e7eb 10px)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      fontSize: 8,
+                      color: "#9ca3af",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {unused >= 6 ? `${unused.toFixed(0)}"` : ""}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {roll.unused > 0.5 && (
+            <div
+              style={{
+                width: diagramWidth,
+                height: unusedBlockHeight,
+                background: "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 5px, #e5e7eb 5px, #e5e7eb 10px)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 10,
+                color: "#6b7280",
+              }}
+            >
+              {feetInches(roll.unused)} left on this roll
+            </div>
+          )}
+        </div>
+      </div>
+
+      {selectedPiece && (
+        <div className="text-xs mt-2 px-2 py-1.5 rounded" style={{ background: "#e6fffe", border: `1px solid ${TEAL_DEEP}`, color: INK }}>
+          <span style={{ fontWeight: 700 }}>Selected:</span> {selectedPiece.label} ({selectedPiece.width.toFixed(1)}&times;{selectedPiece.height.toFixed(1)}")
+          {cutMarks[selectedPiece.id] ? " — marked cut" : ""}
+        </div>
+      )}
+
+      <div className="mt-2 space-y-2">
+        {roll.shelves.map((shelf, si) => (
           <div key={si} className="text-xs" style={{ color: STEEL }}>
-            Cut {si + 1}: {shelf.pieces.map((p) => `${p.label} (${p.width.toFixed(1)}\u00d7${p.height.toFixed(1)}")`).join(", ")} — {shelf.height.toFixed(1)}" of roll
-            {shelf.remaining > 0.5 && ` (${shelf.remaining.toFixed(1)}" unused width)`}
+            <div>
+              <span style={{ fontWeight: 700, color: INK }}>Cut {si + 1}</span> &middot; {shelf.height.toFixed(1)}" of roll
+              {shelf.remaining > 0.5 && ` · ${shelf.remaining.toFixed(1)}" unused width`}
+            </div>
+            <div className="flex flex-wrap gap-1 mt-1">
+              {shelf.pieces.map((p) => {
+                const isSelected = p.id === selectedId;
+                const isCut = !!cutMarks[p.id];
+                return (
+                  <button
+                    key={p.id}
+                    onClick={(e) => { e.stopPropagation(); onSelect(isSelected ? null : p.id); }}
+                    className="text-left rounded"
+                    style={{
+                      padding: "3px 6px",
+                      border: isSelected ? `2px solid ${TEAL_DEEP}` : "1px solid #e5e7eb",
+                      background: isSelected ? "#e6fffe" : "#fff",
+                      color: isCut ? "#9ca3af" : GRAPHITE,
+                      textDecoration: isCut ? "line-through" : "none",
+                    }}
+                  >
+                    {p.label} ({p.width.toFixed(1)}&times;{p.height.toFixed(1)}")
+                  </button>
+                );
+              })}
+            </div>
           </div>
         ))}
       </div>
+      {allPieces.some((p) => p.isSplice) && (
+        <div className="text-xs mt-2" style={{ color: "#b45309" }}>Amber pieces are spliced strips — direction is locked, strips run side by side with a {SPLICE_OVERLAP_IN}" overlap.</div>
+      )}
     </div>
   );
 }
@@ -497,6 +688,13 @@ export default function App() {
   const [rollOverrides, setRollOverrides] = useState({});
   const [expandedGroups, setExpandedGroups] = useState({});
   const [splitMode, setSplitMode] = useState({});
+  const [cutMarks, setCutMarks] = useState({});
+  const [selectedPieceId, setSelectedPieceId] = useState(null);
+  const toggleCut = (id) => setCutMarks((m) => {
+    const next = { ...m };
+    if (next[id]) delete next[id]; else next[id] = true;
+    return next;
+  });
   const [addOnPresets, setAddOnPresets] = useState(DEFAULT_ADDON_PRESETS);
   const [appliedAddOns, setAppliedAddOns] = useState([]);
   const [kmTraveled, setKmTraveled] = useState(0);
@@ -563,6 +761,7 @@ export default function App() {
             if (draft.discountValue != null) setDiscountValue(draft.discountValue);
             if (draft.paymentMethod != null) setPaymentMethod(draft.paymentMethod);
             if (draft.noTax != null) setNoTax(draft.noTax);
+            if (draft.cutMarks) setCutMarks(draft.cutMarks);
             setCurrentQuoteId(draft.currentQuoteId || null);
             setStatus("Picked up right where you left off.");
             setTimeout(() => setStatus(""), 3000);
@@ -580,12 +779,12 @@ export default function App() {
     if (draftTimeout.current) clearTimeout(draftTimeout.current);
     draftTimeout.current = setTimeout(async () => {
       try {
-        const draft = { customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, currentQuoteId, savedAt: Date.now() };
+        const draft = { customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, currentQuoteId, savedAt: Date.now() };
         await window.storage.set("draft:current", JSON.stringify(draft));
       } catch (e) {}
     }, 800);
     return () => clearTimeout(draftTimeout.current);
-  }, [customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, currentQuoteId]);
+  }, [customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, currentQuoteId]);
 
   // Your contact info is a one-time business setting, not tied to any single
   // quote — loaded once on open, and quietly re-saved whenever you edit it.
@@ -851,7 +1050,7 @@ export default function App() {
           for (let i = 0; i < qty; i++) {
             groups[key].pieces.push({
               id: `${w.id}-${i}`,
-              label: `${fl.name} • ${r.name} • Window ${wi + 1}${qty > 1 ? ` (${i + 1}/${qty})` : ""}`,
+              label: `${fl.name} • ${r.name} • ${w.name ? w.name : `Window ${wi + 1}`}${qty > 1 ? ` (${i + 1}/${qty})` : ""}`,
               width,
               height,
             });
@@ -881,7 +1080,7 @@ export default function App() {
       const availableWidths = oversized ? sortedWidths : fitWidths;
       const overriden = rollOverrides[g.key];
       const chosenWidth = overriden && availableWidths.includes(overriden) ? overriden : recommended;
-      const packed = packShelves(g.pieces, chosenWidth, kerf, crossBuffer, rollBuffer);
+      const packed = packBest(g.pieces, chosenWidth, kerf, crossBuffer, rollBuffer);
 
       // Alternative: instead of forcing every piece onto one wide roll just
       // because a couple of big pieces need it, see what happens if each
@@ -889,24 +1088,30 @@ export default function App() {
       // it — a handful of 60-72" pieces no longer drag a bunch of small
       // pieces onto a roll wider (and pricier) than they ever needed.
       let splitPlan = null;
-      if (!oversized) {
-        const pieceTier = (p) => {
-          const minCross = Math.min(p.width, p.height) + crossBuffer;
-          return sortedWidths.find((w) => w >= minCross) ?? sortedWidths[sortedWidths.length - 1];
-        };
-        const distinctTiers = [...new Set(g.pieces.map(pieceTier))].sort((a, b) => a - b);
-        if (distinctTiers.length > 1) {
-          const tierResults = distinctTiers.map((tw) => {
-            const piecesForTier = g.pieces.filter((p) => pieceTier(p) === tw);
-            const tierPacked = packShelves(piecesForTier, tw, kerf, crossBuffer, rollBuffer);
-            return { width: tw, shelves: tierPacked.shelves, totalLength: tierPacked.totalLength, pieceCount: piecesForTier.length };
-          });
-          const splitTotalLength = tierResults.reduce((s, t) => s + t.totalLength, 0);
-          if (splitTotalLength < packed.totalLength - 0.5) {
-            splitPlan = { tiers: tierResults, totalLength: splitTotalLength, savedIn: packed.totalLength - splitTotalLength };
-          }
+      const pieceTier = (p) => {
+        const minCross = Math.min(p.width, p.height) + crossBuffer;
+        return sortedWidths.find((w) => w >= minCross) ?? sortedWidths[sortedWidths.length - 1];
+      };
+      const distinctTiers = [...new Set(g.pieces.map(pieceTier))].sort((a, b) => a - b);
+      if (distinctTiers.length > 1) {
+        const tierResults = distinctTiers.map((tw) => {
+          const piecesForTier = g.pieces.filter((p) => pieceTier(p) === tw);
+          const tierPacked = packBest(piecesForTier, tw, kerf, crossBuffer, rollBuffer);
+          return {
+            width: tw,
+            shelves: tierPacked.shelves,
+            totalLength: tierPacked.totalLength,
+            pieceCount: piecesForTier.length,
+            rolls: splitIntoRolls(tierPacked.shelves, kerf),
+          };
+        });
+        const splitTotalLength = tierResults.reduce((s, t) => s + t.totalLength, 0);
+        if (splitTotalLength < packed.totalLength - 0.5) {
+          splitPlan = { tiers: tierResults, totalLength: splitTotalLength, savedIn: packed.totalLength - splitTotalLength };
         }
       }
+
+      const spliceCount = g.pieces.filter((p) => Math.min(p.width, p.height) + crossBuffer > chosenWidth).length;
 
       return {
         ...g,
@@ -918,7 +1123,9 @@ export default function App() {
         chosenWidth,
         totalLengthIn: packed.totalLength,
         shelves: packed.shelves,
+        rolls: splitIntoRolls(packed.shelves, kerf),
         pieceCount: g.pieces.length,
+        spliceCount,
         splitPlan,
       };
     });
@@ -969,6 +1176,8 @@ export default function App() {
   const discountAmount = discountValue
     ? discountType === "percent"
       ? subtotal * ((parseFloat(discountValue) || 0) / 100)
+      : discountType === "per_sqft"
+      ? (parseFloat(discountValue) || 0) * computed.grandSqft
       : (parseFloat(discountValue) || 0)
     : 0;
   const discountedSubtotal = Math.max(0, subtotal - discountAmount);
@@ -983,7 +1192,7 @@ export default function App() {
       id, savedAt: Date.now(), customer, filmPresets,
       floors,
       tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm,
-      discountType, discountValue, paymentMethod, noTax,
+      discountType, discountValue, paymentMethod, noTax, cutMarks,
       grandTotal: finalTotal,
     };
     try {
@@ -1015,6 +1224,8 @@ export default function App() {
     setDiscountValue(q.discountValue || "");
     setPaymentMethod(q.paymentMethod || "");
     setNoTax(!!q.noTax);
+    setCutMarks(q.cutMarks || {});
+    setSelectedPieceId(null);
     setShowSaved(false);
   };
   const deleteQuote = async (id) => {
@@ -1038,6 +1249,8 @@ export default function App() {
     setDiscountValue("");
     setPaymentMethod("");
     setNoTax(false);
+    setCutMarks({});
+    setSelectedPieceId(null);
     // Pull your actual saved default rates here (not the hardcoded originals) —
     // this matters if you just had an older quote open, since that quote's
     // rates were only a historical snapshot, not your current price list.
@@ -1686,9 +1899,9 @@ export default function App() {
                         </div>
                       )}
                     </div>
-                    {g.oversized && (
-                      <div className="text-xs mt-1.5" style={{ color: "#b91c1c" }}>
-                        No stocked roll width covers this piece — showing your widest available. Confirm with your supplier or plan a splice.
+                    {g.spliceCount > 0 && (
+                      <div className="text-xs mt-1.5" style={{ color: "#b45309" }}>
+                        {g.spliceCount} piece{g.spliceCount !== 1 ? "s are" : " is"} wider than a {useSplit ? "stocked" : `${g.chosenWidth}"`} roll — shown as spliced strips (direction locked, {SPLICE_OVERLAP_IN}" overlap).
                       </div>
                     )}
 
@@ -1711,51 +1924,51 @@ export default function App() {
                       </div>
                     )}
 
-                    {useSplit ? (
-                      <>
-                        <div className="flex justify-between mt-2 text-sm">
-                          <span style={{ color: STEEL }}>Total length needed</span>
-                          <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700 }}>
-                            {g.splitPlan.totalLength.toFixed(1)}" ({feetInches(g.splitPlan.totalLength)})
-                          </span>
-                        </div>
-                        <div className="mt-2 space-y-3">
-                          {g.splitPlan.tiers.map((tier, ti) => (
-                            <div key={tier.width} style={{ borderTop: ti > 0 ? "1px dashed #eee" : "none", paddingTop: ti > 0 ? 8 : 0 }}>
-                              <div className="flex justify-between text-xs" style={{ color: STEEL }}>
-                                <span>{tier.width}" roll &middot; {tier.pieceCount} piece{tier.pieceCount !== 1 ? "s" : ""}</span>
-                                <span style={{ fontFamily: "ui-monospace, monospace" }}>{tier.totalLength.toFixed(1)}" ({feetInches(tier.totalLength)})</span>
-                              </div>
-                              <button
-                                onClick={() => setExpandedGroups((eg) => ({ ...eg, [`${g.key}:${tier.width}`]: !eg[`${g.key}:${tier.width}`] }))}
-                                className="text-xs font-semibold mt-1"
-                                style={{ color: TEAL_DEEP }}
-                              >
-                                {expandedGroups[`${g.key}:${tier.width}`] ? "Hide cut layout" : "Show cut layout"}
-                              </button>
-                              {expandedGroups[`${g.key}:${tier.width}`] && <CutLayoutView group={{ chosenWidth: tier.width, shelves: tier.shelves }} />}
+                    {(() => {
+                      const plans = useSplit
+                        ? g.splitPlan.tiers.map((t) => ({ width: t.width, totalLength: t.totalLength, pieceCount: t.pieceCount, rolls: t.rolls }))
+                        : [{ width: g.chosenWidth, totalLength: g.totalLengthIn, pieceCount: g.pieceCount, rolls: g.rolls }];
+                      const totalLen = plans.reduce((s, p) => s + p.totalLength, 0);
+                      const totalRolls = plans.reduce((s, p) => s + p.rolls.length, 0);
+                      return (
+                        <>
+                          <div className="flex justify-between mt-2 text-sm">
+                            <span style={{ color: STEEL }}>{useSplit ? "Total length needed" : "Length needed"}</span>
+                            <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700 }}>
+                              {totalLen.toFixed(1)}" ({feetInches(totalLen)})
+                            </span>
+                          </div>
+                          <div className="text-xs mt-0.5" style={{ color: STEEL }}>
+                            {plans.map((p) => `${p.rolls.length} × ${p.width}" roll${p.rolls.length !== 1 ? "s" : ""}`).join(" + ")} (100' rolls)
+                          </div>
+                          <button
+                            onClick={() => setExpandedGroups((eg) => ({ ...eg, [g.key]: !eg[g.key] }))}
+                            className="text-xs font-semibold mt-2"
+                            style={{ color: TEAL_DEEP }}
+                          >
+                            {expandedGroups[g.key] ? "Hide cut layouts" : `Show cut layout${totalRolls > 1 ? "s" : ""}`}
+                          </button>
+                          {expandedGroups[g.key] && (
+                            <div className="mt-2 space-y-3">
+                              {plans.map((p) =>
+                                p.rolls.map((roll, ri) => (
+                                  <RollView
+                                    key={`${p.width}-${ri}`}
+                                    roll={roll}
+                                    rollNumber={useSplit ? `${ri + 1} (${p.width}")` : ri + 1}
+                                    rollWidth={p.width}
+                                    cutMarks={cutMarks}
+                                    onToggleCut={toggleCut}
+                                    selectedId={selectedPieceId}
+                                    onSelect={setSelectedPieceId}
+                                  />
+                                ))
+                              )}
                             </div>
-                          ))}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="flex justify-between mt-2 text-sm">
-                          <span style={{ color: STEEL }}>Length needed</span>
-                          <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700 }}>
-                            {g.totalLengthIn.toFixed(1)}" ({feetInches(g.totalLengthIn)})
-                          </span>
-                        </div>
-                        <button
-                          onClick={() => setExpandedGroups((eg) => ({ ...eg, [g.key]: !eg[g.key] }))}
-                          className="text-xs font-semibold mt-2"
-                          style={{ color: TEAL_DEEP }}
-                        >
-                          {expandedGroups[g.key] ? "Hide cut layout" : "Show cut layout"}
-                        </button>
-                        {expandedGroups[g.key] && <CutLayoutView group={g} />}
-                      </>
-                    )}
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -1849,10 +2062,11 @@ export default function App() {
                   <select value={discountType} onChange={(e) => setDiscountType(e.target.value)} className="w-full text-sm px-2 py-1.5 rounded border" style={{ borderColor: "#ddd" }}>
                     <option value="percent">Percent (%)</option>
                     <option value="flat">Flat amount ($)</option>
+                    <option value="per_sqft">Per sq ft ($/sq ft)</option>
                   </select>
                 </div>
                 <div>
-                  <MiniLabel>{discountType === "percent" ? "Discount (%)" : "Discount ($)"}</MiniLabel>
+                  <MiniLabel>{discountType === "percent" ? "Discount (%)" : discountType === "per_sqft" ? "Off per sq ft ($)" : "Discount ($)"}</MiniLabel>
                   <input type="number" step="0.5" value={discountValue} onChange={(e) => setDiscountValue(e.target.value)} placeholder="0" className="w-full text-sm px-2 py-1.5 rounded border" style={{ borderColor: "#ddd" }} />
                 </div>
               </div>
