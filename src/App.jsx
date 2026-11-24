@@ -1087,27 +1087,55 @@ export default function App() {
       // piece instead goes on the SMALLEST stocked width that actually fits
       // it — a handful of 60-72" pieces no longer drag a bunch of small
       // pieces onto a roll wider (and pricier) than they ever needed.
+      // Combined-roll option: try every combination of your stocked widths
+      // (e.g. 72" + 36"), send each piece to the smallest roll in that
+      // combination it fits on, and keep whichever combination uses the least
+      // film. Total film is judged by area (width x length) — a narrow roll is
+      // cheaper per foot, so a plan can be LONGER in linear inches and still
+      // use less film. It's always offered when there's a combination to
+      // offer, with the numbers shown, so you can decide.
       let splitPlan = null;
-      const pieceTier = (p) => {
-        const minCross = Math.min(p.width, p.height) + crossBuffer;
-        return sortedWidths.find((w) => w >= minCross) ?? sortedWidths[sortedWidths.length - 1];
-      };
-      const distinctTiers = [...new Set(g.pieces.map(pieceTier))].sort((a, b) => a - b);
-      if (distinctTiers.length > 1) {
-        const tierResults = distinctTiers.map((tw) => {
-          const piecesForTier = g.pieces.filter((p) => pieceTier(p) === tw);
-          const tierPacked = packBest(piecesForTier, tw, kerf, crossBuffer, rollBuffer);
-          return {
-            width: tw,
-            shelves: tierPacked.shelves,
-            totalLength: tierPacked.totalLength,
-            pieceCount: piecesForTier.length,
-            rolls: splitIntoRolls(tierPacked.shelves, kerf),
+      const minCrossOf = (p) => Math.min(p.width, p.height) + crossBuffer;
+      if (sortedWidths.length > 1 && g.pieces.length > 1) {
+        const tierCache = new Map();
+        const packTier = (w, pcs) => {
+          const key = `${w}|${pcs.map((p) => p.id).join(",")}`;
+          if (!tierCache.has(key)) tierCache.set(key, packBest(pcs, w, kerf, crossBuffer, rollBuffer));
+          return tierCache.get(key);
+        };
+        let bestCombo = null;
+        for (let mask = 1; mask < 1 << sortedWidths.length; mask++) {
+          const set = sortedWidths.filter((_, i) => mask & (1 << i));
+          if (set.length < 2) continue;
+          const assign = new Map(set.map((w) => [w, []]));
+          g.pieces.forEach((p) => {
+            const w = set.find((x) => x >= minCrossOf(p)) ?? set[set.length - 1];
+            assign.get(w).push(p);
+          });
+          // A width nothing lands on is just a smaller combination, which is tried separately.
+          if (set.some((w) => assign.get(w).length === 0)) continue;
+          const tiers = set.map((w) => {
+            const pcs = assign.get(w);
+            const r = packTier(w, pcs);
+            return { width: w, shelves: r.shelves, totalLength: r.totalLength, pieceCount: pcs.length, rolls: splitIntoRolls(r.shelves, kerf) };
+          });
+          const area = tiers.reduce((sum, t) => sum + t.width * t.totalLength, 0) / 144;
+          const length = tiers.reduce((sum, t) => sum + t.totalLength, 0);
+          const rollCount = tiers.reduce((sum, t) => sum + t.rolls.length, 0);
+          if (!bestCombo || area < bestCombo.area - 0.01 || (Math.abs(area - bestCombo.area) <= 0.01 && rollCount < bestCombo.rollCount)) {
+            bestCombo = { tiers, area, length, rollCount };
+          }
+        }
+        if (bestCombo) {
+          const singleArea = (chosenWidth * packed.totalLength) / 144;
+          splitPlan = {
+            tiers: bestCombo.tiers,
+            totalLength: bestCombo.length,
+            area: bestCombo.area,
+            singleArea,
+            areaSaved: singleArea - bestCombo.area,
+            lengthDelta: bestCombo.length - packed.totalLength,
           };
-        });
-        const splitTotalLength = tierResults.reduce((s, t) => s + t.totalLength, 0);
-        if (splitTotalLength < packed.totalLength - 0.5) {
-          splitPlan = { tiers: tierResults, totalLength: splitTotalLength, savedIn: packed.totalLength - splitTotalLength };
         }
       }
 
@@ -1905,24 +1933,39 @@ export default function App() {
                       </div>
                     )}
 
-                    {g.splitPlan && (
-                      <div className="mt-2 p-2" style={{ background: useSplit ? "#f0fffe" : PAPER, border: `1px solid ${useSplit ? TEAL : "#eee"}`, borderRadius: 6 }}>
-                        <div className="flex items-center justify-between flex-wrap gap-2">
-                          <div className="text-xs" style={{ color: useSplit ? TEAL_DEEP : STEEL }}>
-                            {useSplit
-                              ? `Using ${g.splitPlan.tiers.map((t) => `${t.width}"`).join(" + ")} rolls instead of one ${g.chosenWidth}" roll`
-                              : `Splitting across ${g.splitPlan.tiers.map((t) => `${t.width}"`).join(" + ")} rolls would save ${g.splitPlan.savedIn.toFixed(1)}" of material`}
+                    {g.splitPlan && (() => {
+                      const sp = g.splitPlan;
+                      const widthsText = sp.tiers.map((t) => `${t.width}"`).join(" + ");
+                      const saves = sp.areaSaved > 0.05;
+                      const verdict = saves
+                        ? `uses ${sp.areaSaved.toFixed(1)} sq ft less film`
+                        : sp.areaSaved < -0.05
+                        ? `uses ${(-sp.areaSaved).toFixed(1)} sq ft more film`
+                        : "uses about the same film";
+                      return (
+                        <div className="mt-2 p-2" style={{ background: useSplit || saves ? "#f0fffe" : PAPER, border: `1px solid ${useSplit || saves ? TEAL : "#eee"}`, borderRadius: 6 }}>
+                          <div className="flex items-center justify-between flex-wrap gap-2">
+                            <div className="text-xs" style={{ color: useSplit || saves ? TEAL_DEEP : STEEL }}>
+                              {useSplit
+                                ? `Using ${widthsText} rolls instead of one ${g.chosenWidth}" roll`
+                                : `Combine ${widthsText} rolls — ${verdict}`}
+                            </div>
+                            <button
+                              onClick={() => setSplitMode((sm) => ({ ...sm, [g.key]: !sm[g.key] }))}
+                              className="text-xs font-semibold px-2 py-1 rounded"
+                              style={{ background: useSplit ? INK : "#fff", color: useSplit ? "#fff" : TEAL_DEEP, border: `1px solid ${TEAL}` }}
+                            >
+                              {useSplit ? "Use single roll instead" : "Use combined rolls"}
+                            </button>
                           </div>
-                          <button
-                            onClick={() => setSplitMode((sm) => ({ ...sm, [g.key]: !sm[g.key] }))}
-                            className="text-xs font-semibold px-2 py-1 rounded"
-                            style={{ background: useSplit ? INK : "#fff", color: useSplit ? "#fff" : TEAL_DEEP, border: `1px solid ${TEAL}` }}
-                          >
-                            {useSplit ? "Use single roll instead" : "Use split widths"}
-                          </button>
+                          <div className="text-xs mt-1" style={{ color: STEEL }}>
+                            One {g.chosenWidth}" roll: {feetInches(g.totalLengthIn)} long &middot; {sp.singleArea.toFixed(1)} sq ft of film
+                            <br />
+                            {widthsText}: {sp.tiers.map((t) => `${feetInches(t.totalLength)} of ${t.width}"`).join(" + ")} &middot; {sp.area.toFixed(1)} sq ft of film
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {(() => {
                       const plans = useSplit
