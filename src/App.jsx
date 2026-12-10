@@ -64,6 +64,22 @@ const perimeterFt = (w) => {
   const length = parseFloat(w.length) || 0;
   return (2 * (width + length)) / 12;
 };
+// Linear feet of edge for a window row: one pane's perimeter x the number of panes.
+const edgeFt = (w) => perimeterFt(w) * (parseInt(w.qty) || 1);
+const autoLinearQty = (w) => {
+  const v = edgeFt(w);
+  return v > 0 ? Math.round(v * 10) / 10 : "";
+};
+// Is a linear-foot add-on still following the window's size? New ones are
+// flagged as they're created; older ones count as following if they were left
+// at the auto-filled value. Typing your own number turns following off.
+const isAutoQty = (a, w) => {
+  if (a.unit !== "linear_ft") return false;
+  if (a.qtyAuto === true) return true;
+  if (a.qtyAuto === false) return false;
+  const cur = parseFloat(a.qty) || 0;
+  return [perimeterFt(w), edgeFt(w)].some((v) => Math.abs(cur - Math.round(v * 10) / 10) < 0.06);
+};
 
 // Once a device has its own saved price list, a plain "use what's saved" load
 // would permanently hide any new built-in preset added in a future update
@@ -248,6 +264,9 @@ function HexBadge({ size = 34 }) {
 function SectionTitle({ children }) {
   return <div style={{ fontSize: 12, letterSpacing: 1.2, textTransform: "uppercase", fontWeight: 800, color: GRAPHITE }}>{children}</div>;
 }
+function TinyLabel({ children }) {
+  return <div style={{ fontSize: 9, color: STEEL }} className="mb-0.5">{children}</div>;
+}
 function MiniLabel({ children }) {
   return <div style={{ fontSize: 10, letterSpacing: 0.5, textTransform: "uppercase", color: STEEL }} className="mb-1">{children}</div>;
 }
@@ -350,7 +369,7 @@ function WindowRow({ w, idx, filmPresets, addOnPresets, onUpdate, onRemove, onDu
 
       {sqft > 0 && (
         <div className="text-xs mt-1.5" style={{ color: STEEL }}>
-          Perimeter: {perim.toFixed(1)} linear ft (for caulking / silicone)
+          Perimeter: {perim.toFixed(1)} linear ft{(parseInt(w.qty) || 1) > 1 ? ` each · ${edgeFt(w).toFixed(1)} ft total for ${parseInt(w.qty)} panes` : ""} (for caulking / silicone)
         </div>
       )}
 
@@ -369,23 +388,46 @@ function WindowRow({ w, idx, filmPresets, addOnPresets, onUpdate, onRemove, onDu
         </div>
         {windowAddOns.length > 0 && (
           <div className="space-y-1.5 mt-1.5">
-            {windowAddOns.map((a) => (
-              <div key={a.id} className="grid grid-cols-12 gap-1.5 items-end">
-                <div className="col-span-5">
-                  <input value={a.name} onChange={(e) => onUpdateAddOn(a.id, "name", e.target.value)} className="w-full text-xs px-2 py-1 rounded border" style={{ borderColor: "#ddd" }} />
+            {windowAddOns.map((a) => {
+              const rateLabel = a.unit === "linear_ft" ? "$ per lin ft" : a.unit === "sqft" ? "$ per sq ft" : a.unit === "equipment_percent" ? "% markup" : "$ each";
+              const qtyLabel = a.unit === "linear_ft" ? "Linear ft" : a.unit === "sqft" ? "Sq ft" : a.unit === "equipment_percent" ? "Rental cost $" : "Count";
+              const following = isAutoQty(a, w);
+              return (
+                <div key={a.id} className="p-1.5 rounded" style={{ background: "#fafafa", border: "1px solid #f0f0f0" }}>
+                  <div className="flex items-center gap-1.5">
+                    <input value={a.name} onChange={(e) => onUpdateAddOn(a.id, "name", e.target.value)} className="flex-1 min-w-0 text-xs px-2 py-1 rounded border font-semibold" style={{ borderColor: "#ddd" }} />
+                    <button onClick={() => onRemoveAddOn(a.id)} className="text-red-500 p-1 shrink-0" title="Remove"><Trash2 size={13} /></button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 mt-1.5 items-end">
+                    <div>
+                      <TinyLabel>{rateLabel}</TinyLabel>
+                      <input type="number" step="0.25" value={a.rate} onChange={(e) => onUpdateAddOn(a.id, "rate", parseFloat(e.target.value) || 0)} className="w-full text-xs px-2 py-1 rounded border" style={{ borderColor: "#ddd" }} />
+                    </div>
+                    <div>
+                      <TinyLabel>{qtyLabel}</TinyLabel>
+                      <input type="number" step="0.5" value={a.qty} onChange={(e) => onUpdateAddOn(a.id, "qty", e.target.value)} className="w-full text-xs px-2 py-1 rounded border" style={{ borderColor: "#ddd" }} />
+                    </div>
+                    <div className="text-right">
+                      <TinyLabel>Total</TinyLabel>
+                      <div className="text-xs font-bold py-1" style={{ fontFamily: "ui-monospace, monospace" }}>{money(addOnLineTotal(a))}</div>
+                    </div>
+                  </div>
+                  {a.unit === "linear_ft" && (
+                    following ? (
+                      <div className="text-xs mt-1" style={{ color: TEAL_DEEP, fontSize: 10 }}>Follows the window size — updates if you change it</div>
+                    ) : (
+                      <button
+                        onClick={() => { onUpdateAddOn(a.id, "qty", autoLinearQty(w)); onUpdateAddOn(a.id, "qtyAuto", true); }}
+                        className="text-xs mt-1 font-semibold"
+                        style={{ color: TEAL_DEEP, fontSize: 10 }}
+                      >
+                        &#8635; Match window size ({autoLinearQty(w) || 0} ft)
+                      </button>
+                    )
+                  )}
                 </div>
-                <div className="col-span-2">
-                  <input type="number" step="0.25" value={a.rate} onChange={(e) => onUpdateAddOn(a.id, "rate", parseFloat(e.target.value) || 0)} className="w-full text-xs px-2 py-1 rounded border" style={{ borderColor: "#ddd" }} title="Rate" />
-                </div>
-                <div className="col-span-3">
-                  <input type="number" step="0.5" value={a.qty} onChange={(e) => onUpdateAddOn(a.id, "qty", e.target.value)} className="w-full text-xs px-2 py-1 rounded border" style={{ borderColor: "#ddd" }} title={UNIT_QTY_LABELS[a.unit]} />
-                </div>
-                <div className="col-span-1 text-right text-xs" style={{ fontFamily: "ui-monospace, monospace" }}>{money(addOnLineTotal(a))}</div>
-                <div className="col-span-1 flex justify-end">
-                  <button onClick={() => onRemoveAddOn(a.id)} className="text-red-500 p-1"><Trash2 size={13} /></button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -881,7 +923,27 @@ export default function App() {
     setFloors((f) =>
       f.map((fl) =>
         fl.id === floorId
-          ? { ...fl, rooms: fl.rooms.map((r) => (r.id === roomId ? { ...r, windows: r.windows.map((w) => (w.id === winId ? { ...w, [field]: value } : w)) } : r)) }
+          ? {
+              ...fl,
+              rooms: fl.rooms.map((r) =>
+                r.id !== roomId
+                  ? r
+                  : {
+                      ...r,
+                      windows: r.windows.map((w) => {
+                        if (w.id !== winId) return w;
+                        const next = { ...w, [field]: value };
+                        if (field === "width" || field === "length" || field === "qty") {
+                          // Add-ons priced by linear foot follow the window's size.
+                          next.addOns = (w.addOns || []).map((a) =>
+                            isAutoQty(a, w) ? { ...a, qty: autoLinearQty(next), qtyAuto: true } : a
+                          );
+                        }
+                        return next;
+                      }),
+                    }
+              ),
+            }
           : fl
       )
     );
@@ -944,11 +1006,8 @@ export default function App() {
                       windows: r.windows.map((w) => {
                         if (w.id !== winId) return w;
                         let defaultQty = preset.unit === "flat" ? 1 : "";
-                        if (preset.unit === "linear_ft") {
-                          const p = perimeterFt(w);
-                          if (p > 0) defaultQty = Math.round(p * 10) / 10;
-                        }
-                        const newAddOn = { id: uid(), presetId: preset.id, name: preset.name, unit: preset.unit, rate: preset.rate, qty: defaultQty };
+                        if (preset.unit === "linear_ft") defaultQty = autoLinearQty(w);
+                        const newAddOn = { id: uid(), presetId: preset.id, name: preset.name, unit: preset.unit, rate: preset.rate, qty: defaultQty, qtyAuto: preset.unit === "linear_ft" };
                         return { ...w, addOns: [...(w.addOns || []), newAddOn] };
                       }),
                     }
@@ -970,7 +1029,7 @@ export default function App() {
                   : {
                       ...r,
                       windows: r.windows.map((w) =>
-                        w.id !== winId ? w : { ...w, addOns: (w.addOns || []).map((a) => (a.id === addOnId ? { ...a, [field]: value } : a)) }
+                        w.id !== winId ? w : { ...w, addOns: (w.addOns || []).map((a) => (a.id === addOnId ? { ...a, [field]: value, ...(field === "qty" ? { qtyAuto: false } : {}) } : a)) }
                       ),
                     }
               ),
