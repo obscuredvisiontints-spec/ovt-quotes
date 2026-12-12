@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useRef, useEffect } from "react";
 import { Plus, Trash2, Save, FolderOpen, X, Printer, ChevronRight, Eye, EyeOff, Mail, Download, FileSpreadsheet, Copy, Settings } from "lucide-react";
 import jsPDF from "jspdf";
+import PhotoAlbum from "./PhotoAlbum.jsx";
+import { deleteAlbum, countPhotos } from "./photos.js";
 
 const TEAL = "#00C9C8";
 const TEAL_DEEP = "#00918f";
@@ -51,6 +53,16 @@ const DEFAULT_ADDON_PRESETS = [
 ];
 
 const uid = () => Math.random().toString(36).slice(2, 10);
+// Which film a window counts as: the product you typed in, otherwise the preset.
+// Same grouping the roll planner uses, so names match everywhere.
+const filmGroupOf = (w, presets) => {
+  const typed = (w.filmName || "").trim();
+  const preset = presets.find((f) => f.id === w.film);
+  return typed ? { key: `p:${typed.toLowerCase()}`, label: typed } : { key: `c:${w.film}`, label: preset?.label || "Film" };
+};
+// Fresh copies (new ids all the way down) for duplicating rooms and floors.
+const cloneWindow = (w) => ({ ...w, id: uid(), addOns: (w.addOns || []).map((a) => ({ ...a, id: uid() })) });
+const cloneRoom = (r, suffix = " (copy)") => ({ ...r, id: uid(), name: `${r.name}${suffix}`, windows: r.windows.map(cloneWindow) });
 const money = (n) => (isNaN(n) ? "$0.00" : n.toLocaleString("en-CA", { style: "currency", currency: "CAD" }));
 const sqftOf = (w) => ((parseFloat(w.width) || 0) * (parseFloat(w.length) || 0) / 144) * (parseInt(w.qty) || 0);
 const feetInches = (totalIn) => {
@@ -66,6 +78,8 @@ const perimeterFt = (w) => {
 };
 // Linear feet of edge for a window row: one pane's perimeter x the number of panes.
 const edgeFt = (w) => perimeterFt(w) * (parseInt(w.qty) || 1);
+// Edge length that counts toward totals — same pane count as the sq ft math.
+const countedEdgeFt = (w) => perimeterFt(w) * (parseInt(w.qty) || 0);
 const autoLinearQty = (w) => {
   const v = edgeFt(w);
   return v > 0 ? Math.round(v * 10) / 10 : "";
@@ -156,6 +170,25 @@ function splitIntoRolls(shelves, kerf) {
   });
   return rolls.map((r) => ({ ...r, unused: Math.max(ROLL_LENGTH_IN - r.used, 0) }));
 }
+
+// Waste = film pulled off the roll that doesn't end up as a piece (the hatched
+// areas and trim allowance). The unused tail of a 100' roll isn't counted — that
+// stays usable stock, it isn't lost.
+const rollAreaStats = (roll, rollWidth) => {
+  const pieceArea = roll.shelves.reduce((sum, sh) => sum + sh.pieces.reduce((t, p) => t + p.width * p.height, 0), 0) / 144;
+  const usedArea = (rollWidth * roll.used) / 144;
+  return { pieceArea, usedArea };
+};
+const plansWaste = (plans) => {
+  let usedArea = 0, pieceArea = 0;
+  plans.forEach((p) => p.rolls.forEach((r) => {
+    const st = rollAreaStats(r, p.width);
+    usedArea += st.usedArea;
+    pieceArea += st.pieceArea;
+  }));
+  const wasteArea = Math.max(usedArea - pieceArea, 0);
+  return { usedArea, pieceArea, wasteArea, wastePct: usedArea > 0 ? (wasteArea / usedArea) * 100 : 0 };
+};
 
 // First-Fit Decreasing Height shelf packing: pieces already have {cross, length} in inches
 // (cross = dimension that must sit under the roll width, length = dimension pulled along the roll).
@@ -263,6 +296,20 @@ function HexBadge({ size = 34 }) {
 }
 function SectionTitle({ children }) {
   return <div style={{ fontSize: 12, letterSpacing: 1.2, textTransform: "uppercase", fontWeight: 800, color: GRAPHITE }}>{children}</div>;
+}
+// A section title that can be tapped to hide/show the section. When it's
+// hidden, an optional one-line summary stays visible so nothing important
+// (like an active discount) gets forgotten.
+function SectionHeader({ title, collapsed, onToggle, summary }) {
+  return (
+    <button onClick={onToggle} className="w-full flex items-center justify-between gap-2 text-left">
+      <SectionTitle>{title}</SectionTitle>
+      <span className="flex items-center gap-2 shrink-0">
+        {collapsed && summary ? <span className="text-xs" style={{ color: STEEL }}>{summary}</span> : null}
+        <span className="text-xs font-semibold" style={{ color: TEAL_DEEP }}>{collapsed ? "Show" : "Hide"}</span>
+      </span>
+    </button>
+  );
 }
 function TinyLabel({ children }) {
   return <div style={{ fontSize: 9, color: STEEL }} className="mb-0.5">{children}</div>;
@@ -450,10 +497,11 @@ function WindowRow({ w, idx, filmPresets, addOnPresets, onUpdate, onRemove, onDu
   );
 }
 
-function RoomCard({ room, filmPresets, addOnPresets, onRename, onRemoveRoom, onAddWindow, onUpdateWindow, onRemoveWindow, onDuplicateWindow, onToggleWindowHidden, onAddWindowAddOn, onUpdateWindowAddOn, onRemoveWindowAddOn, onApplyFilmToAll, onToggleHidden }) {
+function RoomCard({ room, filmPresets, addOnPresets, onRename, onRemoveRoom, onAddWindow, onUpdateWindow, onRemoveWindow, onDuplicateWindow, onToggleWindowHidden, onAddWindowAddOn, onUpdateWindowAddOn, onRemoveWindowAddOn, onApplyFilmToAll, onDuplicate, onToggleHidden }) {
   const visibleWindows = room.windows.filter((w) => !w.hidden);
   const commonFilm = room.windows.length > 0 && room.windows.every((w) => w.film === room.windows[0].film) ? room.windows[0].film : "";
   const roomSqft = visibleWindows.reduce((s, w) => s + sqftOf(w), 0);
+  const roomEdge = visibleWindows.reduce((s, w) => s + countedEdgeFt(w), 0);
   const roomTotal = visibleWindows.reduce((s, w) => {
     const rate = filmPresets.find((f) => f.id === w.film)?.rate || 0;
     const addOnsTotal = (w.addOns || []).reduce((a, line) => a + addOnLineTotal(line), 0);
@@ -483,11 +531,12 @@ function RoomCard({ room, filmPresets, addOnPresets, onRename, onRemoveRoom, onA
           style={{ fontWeight: 700, fontSize: 13, border: "none", background: "transparent", width: "100%" }}
           className="focus:outline-none"
         />
-        <div className="flex items-center justify-between gap-2 mt-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mt-1">
           <span className="text-xs" style={{ color: STEEL }}>
-            {roomSqft.toFixed(2)} sf &middot; <span style={{ fontWeight: 700, color: INK }}>{money(roomTotal)}</span>
+            {roomSqft.toFixed(2)} sf &middot; {roomEdge.toFixed(1)} lin ft &middot; <span style={{ fontWeight: 700, color: INK }}>{money(roomTotal)}</span>
           </span>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-1">
+            <button onClick={onDuplicate} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5" style={{ color: TEAL_DEEP }} title="Duplicate room"><Copy size={13} /> Duplicate</button>
             <button onClick={onToggleHidden} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5" style={{ color: STEEL }} title="Hide room"><EyeOff size={13} /> Hide</button>
             <button onClick={onRemoveRoom} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5 text-red-500" title="Delete room"><Trash2 size={13} /> Delete</button>
           </div>
@@ -563,6 +612,7 @@ function RollView({ roll, rollNumber, rollWidth, cutMarks, onToggleCut, selected
   const cutCount = allPieces.filter((p) => cutMarks[p.id]).length;
   const selectedPiece = allPieces.find((p) => p.id === selectedId);
   const unusedBlockHeight = Math.min(Math.max(roll.unused * scale, 28), 70);
+  const waste = plansWaste([{ width: rollWidth, rolls: [roll] }]);
 
   return (
     <div style={{ border: "1px solid #e5e7eb", borderRadius: 6 }} className="p-2.5">
@@ -571,6 +621,9 @@ function RollView({ roll, rollNumber, rollWidth, cutMarks, onToggleCut, selected
           <div className="text-sm font-bold">Roll {rollNumber}</div>
           <div className="text-xs" style={{ color: STEEL }}>
             {rollWidth}" wide &middot; {feetInches(roll.used)} used of 100' &middot; {feetInches(roll.unused)} left
+          </div>
+          <div className="text-xs font-semibold" style={{ color: waste.wastePct > 25 ? "#b45309" : TEAL_DEEP }}>
+            Waste: {waste.wastePct.toFixed(1)}% ({waste.wasteArea.toFixed(1)} of {waste.usedArea.toFixed(1)} sq ft)
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -731,6 +784,10 @@ export default function App() {
   const [expandedGroups, setExpandedGroups] = useState({});
   const [splitMode, setSplitMode] = useState({});
   const [cutMarks, setCutMarks] = useState({});
+  const [albumId, setAlbumId] = useState(() => uid());
+  const [collapsed, setCollapsed] = useState({ photos: true });
+  const uiLoaded = useRef(false);
+  const toggleSection = (k) => setCollapsed((c) => ({ ...c, [k]: !c[k] }));
   const [selectedPieceId, setSelectedPieceId] = useState(null);
   const toggleCut = (id) => setCutMarks((m) => {
     const next = { ...m };
@@ -804,6 +861,7 @@ export default function App() {
             if (draft.paymentMethod != null) setPaymentMethod(draft.paymentMethod);
             if (draft.noTax != null) setNoTax(draft.noTax);
             if (draft.cutMarks) setCutMarks(draft.cutMarks);
+            if (draft.albumId) setAlbumId(draft.albumId);
             setCurrentQuoteId(draft.currentQuoteId || null);
             setStatus("Picked up right where you left off.");
             setTimeout(() => setStatus(""), 3000);
@@ -816,17 +874,31 @@ export default function App() {
   // Auto-saves the in-progress quote to this device's storage a moment after
   // every change, so backgrounding the app (a call comes in, you switch apps)
   // never loses work — even if the OS fully closes the page in the background.
+  useEffect(() => {
+    (async () => {
+      try {
+        const r = await window.storage.get("ui:collapsed");
+        if (r && r.value) setCollapsed((c) => ({ ...c, ...JSON.parse(r.value) }));
+      } catch (e) {}
+      uiLoaded.current = true;
+    })();
+  }, []);
+  useEffect(() => {
+    if (!uiLoaded.current) return;
+    window.storage.set("ui:collapsed", JSON.stringify(collapsed)).catch(() => {});
+  }, [collapsed]);
+
   const draftTimeout = useRef(null);
   useEffect(() => {
     if (draftTimeout.current) clearTimeout(draftTimeout.current);
     draftTimeout.current = setTimeout(async () => {
       try {
-        const draft = { customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, currentQuoteId, savedAt: Date.now() };
+        const draft = { customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, albumId, currentQuoteId, savedAt: Date.now() };
         await window.storage.set("draft:current", JSON.stringify(draft));
       } catch (e) {}
     }, 800);
     return () => clearTimeout(draftTimeout.current);
-  }, [customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, currentQuoteId]);
+  }, [customer, filmPresets, floors, tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm, discountType, discountValue, paymentMethod, noTax, cutMarks, albumId, currentQuoteId]);
 
   // Your contact info is a one-time business setting, not tied to any single
   // quote — loaded once on open, and quietly re-saved whenever you edit it.
@@ -894,6 +966,19 @@ export default function App() {
 
   const addRoom = (floorId) =>
     setFloors((f) => f.map((fl) => (fl.id === floorId ? { ...fl, rooms: [...fl.rooms, { id: uid(), name: `Room ${fl.rooms.length + 1}`, hidden: false, windows: [] }] } : fl)));
+  // Duplicate a room (windows, add-ons and all) right below the original, or a
+  // whole floor with all its rooms. Everything gets fresh ids so the copy is
+  // fully independent of the original.
+  const duplicateRoom = (floorId, roomId) =>
+    setFloors((f) =>
+      f.map((fl) => (fl.id !== floorId ? fl : { ...fl, rooms: fl.rooms.flatMap((r) => (r.id === roomId ? [r, cloneRoom(r)] : [r])) }))
+    );
+  const duplicateFloor = (floorId) =>
+    setFloors((f) =>
+      f.flatMap((fl) =>
+        fl.id === floorId ? [fl, { ...fl, id: uid(), name: `${fl.name} (copy)`, rooms: fl.rooms.map((r) => cloneRoom(r, "")) }] : [fl]
+      )
+    );
   const removeRoom = (floorId, roomId) =>
     setFloors((f) => f.map((fl) => (fl.id === floorId ? { ...fl, rooms: fl.rooms.filter((r) => r.id !== roomId) } : fl)));
   const toggleRoomHidden = (floorId, roomId) =>
@@ -1221,9 +1306,12 @@ export default function App() {
   const computed = useMemo(() => {
     let grandSqft = 0, grandTotal = 0, windowAddOnsTotal = 0;
     const byFilm = {};
+    const byFilmName = {};
     const byWindowAddOn = {};
+    const byWindowAddOnFt = {};
+    let grandEdge = 0;
     const floorSummaries = floors.map((fl) => {
-      let floorSqft = 0, floorTotal = 0;
+      let floorSqft = 0, floorTotal = 0, floorEdge = 0;
       fl.rooms.filter((r) => !r.hidden).forEach((r) => {
         r.windows.filter((w) => !w.hidden).forEach((w) => {
           const sqft = sqftOf(w);
@@ -1231,14 +1319,22 @@ export default function App() {
           const total = sqft * rate;
           floorSqft += sqft;
           floorTotal += total;
+          floorEdge += countedEdgeFt(w);
           if (!fl.hidden) {
             byFilm[w.film] = byFilm[w.film] || { sqft: 0, total: 0 };
             byFilm[w.film].sqft += sqft;
             byFilm[w.film].total += total;
+            if (sqft > 0) {
+              const g = filmGroupOf(w, filmPresets);
+              byFilmName[g.key] = byFilmName[g.key] || { label: g.label, sqft: 0, total: 0 };
+              byFilmName[g.key].sqft += sqft;
+              byFilmName[g.key].total += total;
+            }
             (w.addOns || []).forEach((a) => {
               const t = addOnLineTotal(a);
               windowAddOnsTotal += t;
               byWindowAddOn[a.name] = (byWindowAddOn[a.name] || 0) + t;
+              if (a.unit === "linear_ft") byWindowAddOnFt[a.name] = (byWindowAddOnFt[a.name] || 0) + (parseFloat(a.qty) || 0);
             });
           }
         });
@@ -1246,10 +1342,11 @@ export default function App() {
       if (!fl.hidden) {
         grandSqft += floorSqft;
         grandTotal += floorTotal;
+        grandEdge += floorEdge;
       }
-      return { id: fl.id, name: fl.name, sqft: floorSqft, total: floorTotal, hidden: fl.hidden };
+      return { id: fl.id, name: fl.name, sqft: floorSqft, total: floorTotal, edge: floorEdge, hidden: fl.hidden };
     });
-    return { floorSummaries, byFilm, grandSqft, grandTotal, windowAddOnsTotal, byWindowAddOn };
+    return { floorSummaries, byFilm, byFilmName, grandSqft, grandEdge, grandTotal, windowAddOnsTotal, byWindowAddOn, byWindowAddOnFt };
   }, [floors, filmPresets]);
 
   const addOnsTotal = appliedAddOns.reduce((s, a) => s + addOnLineTotal(a), 0);
@@ -1279,7 +1376,7 @@ export default function App() {
       id, savedAt: Date.now(), customer, filmPresets,
       floors,
       tripFee, taxRate, addOnPresets, appliedAddOns, kmTraveled, fuelRatePerKm,
-      discountType, discountValue, paymentMethod, noTax, cutMarks,
+      discountType, discountValue, paymentMethod, noTax, cutMarks, albumId,
       grandTotal: finalTotal,
     };
     try {
@@ -1313,17 +1410,33 @@ export default function App() {
     setNoTax(!!q.noTax);
     setCutMarks(q.cutMarks || {});
     setSelectedPieceId(null);
+    setAlbumId(q.albumId || q.id);
     setShowSaved(false);
   };
   const deleteQuote = async (id) => {
+    const doomed = saved.find((q) => q.id === id);
+    const doomedAlbum = (doomed && doomed.albumId) || id;
     try {
       await window.storage.delete(`roomquote:${id}`);
       setSaved((s) => s.filter((q) => q.id !== id));
       if (id === currentQuoteId) setCurrentQuoteId(null);
     } catch (e) {}
+    // The project's photo album goes with it.
+    try { await deleteAlbum(doomedAlbum); } catch (e) {}
+    if (doomedAlbum === albumId) setAlbumId(uid());
   };
 
   const newQuote = async () => {
+    // Photos on a quote you never saved would be orphaned — check first.
+    if (!currentQuoteId) {
+      let n = 0;
+      try { n = await countPhotos(albumId); } catch (e) {}
+      if (n > 0) {
+        if (!window.confirm(`This quote hasn't been saved and has ${n} photo${n > 1 ? "s" : ""}. Starting a new quote will delete them. Continue? (Tap Cancel, then Save first, to keep them.)`)) return;
+        try { await deleteAlbum(albumId); } catch (e) {}
+      }
+    }
+    setAlbumId(uid());
     setCurrentQuoteId(null);
     setCustomer({ name: "", address: "", city: "", projectName: "", phone: "", email: "", date: new Date().toISOString().slice(0, 10) });
     setFloors([{ id: uid(), name: "Main Floor", hidden: false, rooms: [{ id: uid(), name: "Living Room", hidden: false, windows: [] }] }]);
@@ -1356,57 +1469,83 @@ export default function App() {
 
   // Shared summary used by both the PDF export and the email body, so the two
   // always match and totals never drift.
-  const buildQuoteSummary = () => ({
-    date: new Date().toLocaleDateString("en-CA"),
-    customer,
-    floorLines: computed.floorSummaries.filter((fs) => !fs.hidden),
-    floorGroups: floors
+  const buildQuoteSummary = () => {
+    // Travel is folded into the film prices on the quote. Spreading it across
+    // every film / room / floor figure in proportion means all of those still
+    // add up to the "Materials & Labor" line the client sees.
+    const materials = computed.grandTotal;
+    const travelFactor = materials > 0 ? 1 + travelTotal / materials : 1;
+    const round2 = (n) => Math.round(n * 100) / 100;
+
+    const floorGroups = floors
       .filter((fl) => !fl.hidden)
       .map((fl) => {
         const rooms = fl.rooms
           .filter((r) => !r.hidden)
           .map((r) => {
-            const visibleWindows = r.windows.filter((w) => !w.hidden);
             let sqft = 0, total = 0;
-            const filmSet = new Set();
-            visibleWindows.forEach((w) => {
+            const films = {};
+            r.windows.filter((w) => !w.hidden).forEach((w) => {
               const ws = sqftOf(w);
-              const preset = filmPresets.find((f) => f.id === w.film);
-              const rate = preset?.rate || 0;
+              const rate = filmPresets.find((f) => f.id === w.film)?.rate || 0;
               sqft += ws;
               total += ws * rate;
-              const label = (w.filmName || "").trim() || preset?.label || "";
-              if (label && ws > 0) filmSet.add(label);
+              if (ws > 0) {
+                const g = filmGroupOf(w, filmPresets);
+                films[g.key] = films[g.key] || { label: g.label, total: 0 };
+                films[g.key].total += ws * rate;
+              }
             });
-            return { roomName: r.name, sqft, total, films: Array.from(filmSet) };
+            const filmLines = Object.values(films)
+              .map((f) => ({ label: f.label, total: f.total * travelFactor }))
+              .sort((x, y) => y.total - x.total);
+            return { roomName: r.name, sqft, total: total * travelFactor, filmLines };
           })
           .filter((r) => r.sqft > 0);
-        const floorSqft = rooms.reduce((s, r) => s + r.sqft, 0);
-        const floorTotal = rooms.reduce((s, r) => s + r.total, 0);
+        const floorSqft = rooms.reduce((sum, r) => sum + r.sqft, 0);
+        const floorTotal = rooms.reduce((sum, r) => sum + r.total, 0);
         return { floorName: fl.name, floorSqft, floorTotal, rooms };
       })
-      .filter((fg) => fg.rooms.length > 0),
-    filmLines: Object.entries(computed.byFilm).map(([id, v]) => ({
-      label: filmPresets.find((f) => f.id === id)?.label || id,
-      sqft: v.sqft,
-      total: v.total,
-    })),
-    addonLines: appliedAddOns.map((a) => ({ name: a.name, total: addOnLineTotal(a) })),
-    windowAddonLines: Object.entries(computed.byWindowAddOn).map(([name, total]) => ({ name, total })),
-    grandSqft: computed.grandSqft,
-    materialsTotal: computed.grandTotal,
-    addonsTotal: addOnsTotal,
-    windowAddonsTotal: computed.windowAddOnsTotal,
-    travelTotal,
-    materialsPlusTravel: computed.grandTotal + travelTotal,
-    subtotal,
-    discountLabel: discountAmount > 0 ? (discountType === "percent" ? `Discount (${parseFloat(discountValue) || 0}%)` : "Discount") : "",
-    discountAmount,
-    discountedSubtotal,
-    taxRate: parseFloat(taxRate) || 0,
-    tax,
-    total: finalTotal,
-  });
+      .filter((fg) => fg.rooms.length > 0);
+
+    // Whole-project price per film, rounded to cents with any leftover cent
+    // put on the biggest line so the lines add up exactly to Materials & Labor.
+    const priceFilmLines = Object.values(computed.byFilmName)
+      .map((f) => ({ label: f.label, total: round2(f.total * travelFactor) }))
+      .sort((x, y) => y.total - x.total);
+    if (priceFilmLines.length > 0) {
+      const diff = round2(round2(materials + travelTotal) - priceFilmLines.reduce((sum, f) => sum + f.total, 0));
+      if (diff !== 0 && Math.abs(diff) < 0.5) priceFilmLines[0].total = round2(priceFilmLines[0].total + diff);
+    }
+
+    return {
+      date: new Date().toLocaleDateString("en-CA"),
+      customer,
+      floorLines: computed.floorSummaries.filter((fs) => !fs.hidden),
+      floorGroups,
+      priceFilmLines,
+      filmLines: Object.entries(computed.byFilm).map(([id, v]) => ({
+        label: filmPresets.find((f) => f.id === id)?.label || id,
+        sqft: v.sqft,
+        total: v.total,
+      })),
+      addonLines: appliedAddOns.map((a) => ({ name: a.name, total: addOnLineTotal(a) })),
+      windowAddonLines: Object.entries(computed.byWindowAddOn).map(([name, total]) => ({ name, total })),
+      grandSqft: computed.grandSqft,
+      materialsTotal: computed.grandTotal,
+      addonsTotal: addOnsTotal,
+      windowAddonsTotal: computed.windowAddOnsTotal,
+      travelTotal,
+      materialsPlusTravel: computed.grandTotal + travelTotal,
+      subtotal,
+      discountLabel: discountAmount > 0 ? (discountType === "percent" ? `Discount (${parseFloat(discountValue) || 0}%)` : "Discount") : "",
+      discountAmount,
+      discountedSubtotal,
+      taxRate: parseFloat(taxRate) || 0,
+      tax,
+      total: finalTotal,
+    };
+  };
 
   const exportPDF = () => {
     const s = buildQuoteSummary();
@@ -1450,14 +1589,41 @@ export default function App() {
     if (s.customer.phone) { doc.text(s.customer.phone, 14, y); y += 5; }
     if (s.customer.email) { doc.text(s.customer.email, 14, y); y += 5; }
 
-    y += 6;
-    doc.setFont(undefined, "bold");
-    doc.setFontSize(11);
-    doc.text("Breakdown by Floor & Room", 14, y);
-    doc.setFont(undefined, "normal");
-    doc.setFontSize(10);
-    y += 7;
+    // Start a new page whenever the next block wouldn't fit.
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const ensure = (h) => {
+      if (y + h > pageHeight - 16) {
+        doc.addPage();
+        y = 20;
+        doc.setTextColor(20, 20, 20);
+        doc.setFont(undefined, "normal");
+        doc.setFontSize(10);
+      }
+    };
+    const sectionTitle = (text) => {
+      ensure(22);
+      y += 6;
+      doc.setFont(undefined, "bold");
+      doc.setFontSize(11);
+      doc.setTextColor(20, 20, 20);
+      doc.text(text, 14, y);
+      doc.setFont(undefined, "normal");
+      doc.setFontSize(10);
+      y += 7;
+    };
+    const plainRow = (label, value) => {
+      ensure(7);
+      doc.setFont(undefined, "normal");
+      doc.setFontSize(10);
+      doc.setTextColor(20, 20, 20);
+      doc.text(label, 14, y);
+      doc.text(value, pageWidth - 14, y, { align: "right" });
+      y += 6;
+    };
+
+    sectionTitle("Breakdown by Floor & Room");
     s.floorGroups.forEach((fg) => {
+      ensure(22);
       doc.setFont(undefined, "bold");
       doc.setTextColor(20, 20, 20);
       doc.setFontSize(10);
@@ -1466,14 +1632,28 @@ export default function App() {
       y += 6;
       doc.setFont(undefined, "normal");
       fg.rooms.forEach((rl) => {
+        ensure(18);
+        doc.setFontSize(10);
         doc.setTextColor(60, 60, 60);
         doc.text(rl.roomName, 20, y);
         doc.text(money(rl.total), pageWidth - 14, y, { align: "right" });
         y += 5;
-        if (rl.films.length > 0) {
+        if (rl.filmLines.length > 1) {
+          // Several films in one room: show what each one costs.
+          rl.filmLines.forEach((fl) => {
+            ensure(6);
+            doc.setFontSize(8.5);
+            doc.setTextColor(130, 130, 130);
+            doc.text(fl.label, 26, y);
+            doc.text(money(fl.total), pageWidth - 14, y, { align: "right" });
+            y += 4.8;
+          });
+          doc.setFontSize(10);
+          y += 1.5;
+        } else if (rl.filmLines.length === 1) {
           doc.setFontSize(8.5);
           doc.setTextColor(130, 130, 130);
-          doc.text(`Film: ${rl.films.join(", ")}`, 20, y);
+          doc.text(`Film: ${rl.filmLines[0].label}`, 20, y);
           doc.setFontSize(10);
           y += 5.5;
         } else {
@@ -1482,38 +1662,37 @@ export default function App() {
       });
       y += 2;
     });
-    y += 4;
+    ensure(10);
+    y += 2;
+    doc.setTextColor(20, 20, 20);
+    doc.setFont(undefined, "bold");
+    doc.setFontSize(10);
+    doc.text("Total area", 14, y);
+    doc.text(`${s.grandSqft.toFixed(1)} sq ft`, pageWidth - 14, y, { align: "right" });
+    doc.setFont(undefined, "normal");
+    y += 6;
 
-    if (s.addonLines.length > 0) {
-      y += 4;
-      doc.setFont(undefined, "bold");
-      doc.setFontSize(11);
-      doc.text("Add-Ons (Whole Job)", 14, y);
-      doc.setFont(undefined, "normal");
-      doc.setFontSize(10);
-      y += 7;
-      s.addonLines.forEach((a) => {
-        doc.text(a.name, 14, y);
-        doc.text(money(a.total), pageWidth - 14, y, { align: "right" });
+    const hasAddOns = s.addonLines.length > 0 || s.windowAddonLines.length > 0;
+    if (s.priceFilmLines.length > 0 || hasAddOns) {
+      sectionTitle(hasAddOns ? "Pricing by Film & Add-Ons" : "Pricing by Film");
+      s.priceFilmLines.forEach((f) => plainRow(f.label, money(f.total)));
+      const addOnGroup = (title, lines) => {
+        if (lines.length === 0) return;
+        ensure(16);
+        y += 3;
+        doc.setFont(undefined, "bold");
+        doc.setFontSize(10);
+        doc.setTextColor(90, 90, 90);
+        doc.text(title, 14, y);
+        doc.setFont(undefined, "normal");
         y += 6;
-      });
+        lines.forEach((a) => plainRow(a.name, money(a.total)));
+      };
+      addOnGroup("Add-Ons (Whole Job)", s.addonLines);
+      addOnGroup("Add-Ons (Per Window)", s.windowAddonLines);
     }
 
-    if (s.windowAddonLines.length > 0) {
-      y += 4;
-      doc.setFont(undefined, "bold");
-      doc.setFontSize(11);
-      doc.text("Add-Ons (Per Window)", 14, y);
-      doc.setFont(undefined, "normal");
-      doc.setFontSize(10);
-      y += 7;
-      s.windowAddonLines.forEach((a) => {
-        doc.text(a.name, 14, y);
-        doc.text(money(a.total), pageWidth - 14, y, { align: "right" });
-        y += 6;
-      });
-    }
-
+    ensure(70);
     y += 6;
     doc.setDrawColor(220, 220, 220);
     doc.line(14, y, pageWidth - 14, y);
@@ -1561,18 +1740,24 @@ export default function App() {
       lines.push(`${fg.floorName} — ${money(fg.floorTotal)}`);
       fg.rooms.forEach((rl) => {
         lines.push(`  ${rl.roomName} — ${money(rl.total)}`);
-        if (rl.films.length > 0) lines.push(`    Film: ${rl.films.join(", ")}`);
+        if (rl.filmLines.length > 1) rl.filmLines.forEach((f) => lines.push(`    ${f.label} — ${money(f.total)}`));
+        else if (rl.filmLines.length === 1) lines.push(`    Film: ${rl.filmLines[0].label}`);
       });
     });
-    if (s.addonLines.length > 0) {
+    lines.push(`Total area: ${s.grandSqft.toFixed(1)} sq ft`);
+    const hasAddOns = s.addonLines.length > 0 || s.windowAddonLines.length > 0;
+    if (s.priceFilmLines.length > 0 || hasAddOns) {
       lines.push("");
-      lines.push("Add-Ons (Whole Job):");
-      s.addonLines.forEach((a) => lines.push(`  ${a.name} — ${money(a.total)}`));
-    }
-    if (s.windowAddonLines.length > 0) {
-      lines.push("");
-      lines.push("Add-Ons (Per Window):");
-      s.windowAddonLines.forEach((a) => lines.push(`  ${a.name} — ${money(a.total)}`));
+      lines.push(hasAddOns ? "Pricing by Film & Add-Ons:" : "Pricing by Film:");
+      s.priceFilmLines.forEach((f) => lines.push(`  ${f.label} — ${money(f.total)}`));
+      if (s.addonLines.length > 0) {
+        lines.push("  Add-Ons (Whole Job):");
+        s.addonLines.forEach((a) => lines.push(`    ${a.name} — ${money(a.total)}`));
+      }
+      if (s.windowAddonLines.length > 0) {
+        lines.push("  Add-Ons (Per Window):");
+        s.windowAddonLines.forEach((a) => lines.push(`    ${a.name} — ${money(a.total)}`));
+      }
     }
     lines.push("");
     lines.push(`Materials & Labor: ${money(s.materialsPlusTravel)}`);
@@ -1744,6 +1929,8 @@ export default function App() {
             </div>
           </section>
 
+          <PhotoAlbum albumId={albumId} open={!collapsed.photos} onToggle={() => toggleSection("photos")} />
+
           {floors.map((fl) => {
             const fs = computed.floorSummaries.find((s) => s.id === fl.id);
 
@@ -1767,11 +1954,12 @@ export default function App() {
               <section key={fl.id} style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5">
                 <div className="mb-3">
                   <input value={fl.name} onChange={(e) => renameFloor(fl.id, e.target.value)} style={{ fontWeight: 800, fontSize: 15, border: "none", background: "transparent", width: "100%" }} className="focus:outline-none" />
-                  <div className="flex items-center justify-between gap-2 mt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 mt-1">
                     <div className="text-xs" style={{ color: STEEL }}>
-                      {fs.sqft.toFixed(2)} sq ft &middot; <span style={{ fontWeight: 700, color: INK }}>{money(fs.total)}</span>
+                      {fs.sqft.toFixed(2)} sq ft &middot; {fs.edge.toFixed(1)} lin ft &middot; <span style={{ fontWeight: 700, color: INK }}>{money(fs.total)}</span>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button onClick={() => duplicateFloor(fl.id)} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5" style={{ color: TEAL_DEEP }} title="Duplicate floor"><Copy size={14} /> Duplicate</button>
                       <button onClick={() => toggleFloorHidden(fl.id)} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5" style={{ color: STEEL }} title="Hide floor"><EyeOff size={14} /> Hide</button>
                       {floors.length > 1 && <button onClick={() => removeFloor(fl.id)} className="flex items-center gap-1 text-xs font-semibold px-2 py-1.5 text-red-500" title="Delete floor"><Trash2 size={14} /> Delete</button>}
                     </div>
@@ -1796,6 +1984,7 @@ export default function App() {
                       onUpdateWindowAddOn={(winId, addOnId, field, value) => updateWindowAddOn(fl.id, r.id, winId, addOnId, field, value)}
                       onRemoveWindowAddOn={(winId, addOnId) => removeWindowAddOn(fl.id, r.id, winId, addOnId)}
                       onApplyFilmToAll={(filmId) => applyFilmToAllWindows(fl.id, r.id, filmId)}
+                      onDuplicate={() => duplicateRoom(fl.id, r.id)}
                       onToggleHidden={() => toggleRoomHidden(fl.id, r.id)}
                     />
                   ))}
@@ -1817,7 +2006,9 @@ export default function App() {
           </button>
 
           <section style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5">
-            <SectionTitle>Add-Ons & Extra Charges</SectionTitle>
+            <SectionHeader title="Add-Ons & Extra Charges" collapsed={!!collapsed.addons} onToggle={() => toggleSection("addons")} summary={appliedAddOns.length > 0 ? `${appliedAddOns.length} applied · ${money(addOnsTotal)}` : "none applied"} />
+            {!collapsed.addons && (
+            <>
             <div className="text-xs mt-1" style={{ color: STEEL }}>Manage your standard charges below, then add them to this specific quote in the section underneath.</div>
 
             <div className="mt-4">
@@ -1901,10 +2092,14 @@ export default function App() {
                 ))}
               </div>
             </div>
+            </>
+            )}
           </section>
 
           <section style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5">
-            <SectionTitle>Roll & Cut Planning</SectionTitle>
+            <SectionHeader title="Roll & Cut Planning" collapsed={!!collapsed.roll} onToggle={() => toggleSection("roll")} summary={`${rollResults.length} film${rollResults.length !== 1 ? "s" : ""}`} />
+            {!collapsed.roll && (
+            <>
             <div className="text-xs mt-1" style={{ color: STEEL }}>
               Groups every pane by the actual film product (or preset, if you haven't typed one in yet) and tells you the smallest roll width that covers it.
             </div>
@@ -1995,6 +2190,8 @@ export default function App() {
                     {g.splitPlan && (() => {
                       const sp = g.splitPlan;
                       const widthsText = sp.tiers.map((t) => `${t.width}"`).join(" + ");
+                      const singleWaste = plansWaste([{ width: g.chosenWidth, rolls: g.rolls }]).wastePct;
+                      const splitWaste = plansWaste(sp.tiers).wastePct;
                       const saves = sp.areaSaved > 0.05;
                       const verdict = saves
                         ? `uses ${sp.areaSaved.toFixed(1)} sq ft less film`
@@ -2018,9 +2215,9 @@ export default function App() {
                             </button>
                           </div>
                           <div className="text-xs mt-1" style={{ color: STEEL }}>
-                            One {g.chosenWidth}" roll: {feetInches(g.totalLengthIn)} long &middot; {sp.singleArea.toFixed(1)} sq ft of film
+                            One {g.chosenWidth}" roll: {feetInches(g.totalLengthIn)} long &middot; {sp.singleArea.toFixed(1)} sq ft of film &middot; {singleWaste.toFixed(1)}% waste
                             <br />
-                            {widthsText}: {sp.tiers.map((t) => `${feetInches(t.totalLength)} of ${t.width}"`).join(" + ")} &middot; {sp.area.toFixed(1)} sq ft of film
+                            {widthsText}: {sp.tiers.map((t) => `${feetInches(t.totalLength)} of ${t.width}"`).join(" + ")} &middot; {sp.area.toFixed(1)} sq ft of film &middot; {splitWaste.toFixed(1)}% waste
                           </div>
                         </div>
                       );
@@ -2032,6 +2229,7 @@ export default function App() {
                         : [{ width: g.chosenWidth, totalLength: g.totalLengthIn, pieceCount: g.pieceCount, rolls: g.rolls }];
                       const totalLen = plans.reduce((s, p) => s + p.totalLength, 0);
                       const totalRolls = plans.reduce((s, p) => s + p.rolls.length, 0);
+                      const wasteAll = plansWaste(plans);
                       return (
                         <>
                           <div className="flex justify-between mt-2 text-sm">
@@ -2042,6 +2240,9 @@ export default function App() {
                           </div>
                           <div className="text-xs mt-0.5" style={{ color: STEEL }}>
                             {plans.map((p) => `${p.rolls.length} × ${p.width}" roll${p.rolls.length !== 1 ? "s" : ""}`).join(" + ")} (100' rolls)
+                          </div>
+                          <div className="text-xs mt-0.5 font-semibold" style={{ color: wasteAll.wastePct > 25 ? "#b45309" : TEAL_DEEP }}>
+                            Waste: {wasteAll.wastePct.toFixed(1)}% &middot; {wasteAll.usedArea.toFixed(1)} sq ft of film for {wasteAll.pieceArea.toFixed(1)} sq ft of pieces
                           </div>
                           <button
                             onClick={() => setExpandedGroups((eg) => ({ ...eg, [g.key]: !eg[g.key] }))}
@@ -2075,6 +2276,8 @@ export default function App() {
                 );
               })}
             </div>
+            </>
+            )}
           </section>
         </div>
 
@@ -2084,21 +2287,21 @@ export default function App() {
               <SectionTitle>Per Floor</SectionTitle>
               <div className="mt-3 space-y-2 text-sm">
                 {computed.floorSummaries.filter((fs) => !fs.hidden).map((fs) => (
-                  <div key={fs.id} className="flex justify-between">
+                  <div key={fs.id} className="flex flex-wrap justify-between gap-x-2">
                     <span style={{ color: STEEL }}>{fs.name}</span>
-                    <span style={{ fontFamily: "ui-monospace, monospace" }}>{fs.sqft.toFixed(1)} sf &middot; {money(fs.total)}</span>
+                    <span style={{ fontFamily: "ui-monospace, monospace" }}>{fs.sqft.toFixed(1)} sf &middot; {fs.edge.toFixed(1)} lin ft &middot; {money(fs.total)}</span>
                   </div>
                 ))}
               </div>
             </div>
 
             <div style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5">
-              <SectionTitle>By Film / Protection Type</SectionTitle>
+              <SectionTitle>Price by Film</SectionTitle>
               <div className="mt-3 space-y-2 text-sm">
-                {Object.keys(computed.byFilm).length === 0 && <div style={{ color: STEEL }} className="text-xs">No windows added yet.</div>}
-                {Object.entries(computed.byFilm).map(([id, v]) => (
-                  <div key={id} className="flex justify-between">
-                    <span style={{ color: STEEL }}>{filmPresets.find((f) => f.id === id)?.label || id}</span>
+                {Object.keys(computed.byFilmName).length === 0 && <div style={{ color: STEEL }} className="text-xs">No windows added yet.</div>}
+                {Object.entries(computed.byFilmName).map(([key, v]) => (
+                  <div key={key} className="flex justify-between gap-2">
+                    <span style={{ color: STEEL }}>{v.label}</span>
                     <span style={{ fontFamily: "ui-monospace, monospace" }}>{v.sqft.toFixed(1)} sf &middot; {money(v.total)}</span>
                   </div>
                 ))}
@@ -2124,8 +2327,8 @@ export default function App() {
                 <SectionTitle>Add-Ons (Per Window)</SectionTitle>
                 <div className="mt-3 space-y-2 text-sm">
                   {Object.entries(computed.byWindowAddOn).map(([name, total]) => (
-                    <div key={name} className="flex justify-between">
-                      <span style={{ color: STEEL }}>{name}</span>
+                    <div key={name} className="flex justify-between gap-2">
+                      <span style={{ color: STEEL }}>{name}{computed.byWindowAddOnFt[name] ? ` · ${computed.byWindowAddOnFt[name].toFixed(1)} lin ft` : ""}</span>
                       <span style={{ fontFamily: "ui-monospace, monospace" }}>{money(total)}</span>
                     </div>
                   ))}
@@ -2156,7 +2359,9 @@ export default function App() {
             </div>
 
             <div style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5">
-              <SectionTitle>Discount</SectionTitle>
+              <SectionHeader title="Discount" collapsed={!!collapsed.discount} onToggle={() => toggleSection("discount")} summary={discountAmount > 0 ? `-${money(discountAmount)}` : "none"} />
+              {!collapsed.discount && (
+              <>
               <div className="text-xs mt-1" style={{ color: STEEL }}>Leave blank for no discount — it won't appear on the quote at all unless there's a value here.</div>
               <div className="grid grid-cols-2 gap-3 mt-3">
                 <div>
@@ -2178,10 +2383,14 @@ export default function App() {
                   <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700, color: "#b91c1c" }}>-{money(discountAmount)}</span>
                 </div>
               )}
+            </>
+            )}
             </div>
 
             <div style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8 }} className="p-5 print:hidden">
-              <SectionTitle>Job Details (Your Reference Only)</SectionTitle>
+              <SectionHeader title="Job Details (Your Reference Only)" collapsed={!!collapsed.job} onToggle={() => toggleSection("job")} summary={`${paymentMethod === "cash" ? "Cash" : paymentMethod === "etransfer" ? "E-Transfer" : "no method"}${noTax ? " · no tax" : ""}`} />
+              {!collapsed.job && (
+              <>
               <div className="text-xs mt-1" style={{ color: STEEL }}>Never shown on the quote — just for you to keep track of.</div>
               <div className="mt-3">
                 <MiniLabel>Payment Method</MiniLabel>
@@ -2207,12 +2416,15 @@ export default function App() {
                   <span style={{ position: "absolute", top: 2, left: noTax ? 20 : 2, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left 0.15s" }} />
                 </button>
               </div>
+            </>
+            )}
             </div>
 
             <div style={{ background: INK, color: "#fff", borderRadius: 8 }} className="p-5">
               <div style={{ fontSize: 11, letterSpacing: 1.5, textTransform: "uppercase", color: "#9ca3af" }}>Quote Total</div>
               <div className="mt-4 space-y-2 text-sm">
                 <div className="flex justify-between"><span style={{ color: "#9ca3af" }}>Total sq ft</span><span style={{ fontFamily: "ui-monospace, monospace" }}>{computed.grandSqft.toFixed(2)}</span></div>
+                <div className="flex justify-between"><span style={{ color: "#9ca3af" }}>Total caulking (lin ft)</span><span style={{ fontFamily: "ui-monospace, monospace" }}>{computed.grandEdge.toFixed(1)}</span></div>
                 <div className="flex justify-between"><span style={{ color: "#9ca3af" }}>Materials + labor</span><span style={{ fontFamily: "ui-monospace, monospace" }}>{money(computed.grandTotal)}</span></div>
                 <div className="flex justify-between"><span style={{ color: "#9ca3af" }}>Add-Ons (Whole Job)</span><span style={{ fontFamily: "ui-monospace, monospace" }}>{money(addOnsTotal)}</span></div>
                 <div className="flex justify-between"><span style={{ color: "#9ca3af" }}>Add-Ons (Per Window)</span><span style={{ fontFamily: "ui-monospace, monospace" }}>{money(computed.windowAddOnsTotal)}</span></div>
@@ -2327,7 +2539,7 @@ export default function App() {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (window.confirm(`Delete the saved quote for ${q.customer?.name || "this customer"}? This can't be undone.`)) {
+                        if (window.confirm(`Delete the saved quote for ${q.customer?.name || "this customer"}? Its photo album will be deleted too. This can't be undone.`)) {
                           deleteQuote(q.id);
                         }
                       }}
