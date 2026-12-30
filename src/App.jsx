@@ -204,10 +204,10 @@ function packShelves(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer, opts =
   const withOrientations = expandSplicePieces(rawPieces, rollWidth, crossBuffer, rollBuffer).map((p) => {
     if (p.lockOrientation) {
       // Spliced strip: direction is fixed — strip width across, long side along the roll.
-      return { ...p, orientations: [{ cross: p.width, length: p.height + rollBuffer }] };
+      return { ...p, orientations: [{ cross: p.width, length: p.height + rollBuffer, across: p.width, along: p.height }] };
     }
-    const optA = { cross: p.width + crossBuffer, length: p.height + rollBuffer };
-    const optB = { cross: p.height + crossBuffer, length: p.width + rollBuffer };
+    const optA = { cross: p.width + crossBuffer, length: p.height + rollBuffer, across: p.width, along: p.height };
+    const optB = { cross: p.height + crossBuffer, length: p.width + rollBuffer, across: p.height, along: p.width };
     let orientations = p.width !== p.height ? [optA, optB] : [optA];
     orientations = orientations.filter((o) => o.cross <= rollWidth);
     if (orientations.length === 0) orientations = [optA.cross <= optB.cross ? optA : optB];
@@ -245,11 +245,11 @@ function packShelves(rawPieces, rollWidth, kerf, crossBuffer, rollBuffer, opts =
       p.orientations[0]
     );
     if (best && best.cost <= freshOrientation.length + kerf) {
-      best.shelf.pieces.push({ ...p, cross: best.orientation.cross, length: best.orientation.length });
+      best.shelf.pieces.push({ ...p, cross: best.orientation.cross, length: best.orientation.length, across: best.orientation.across, along: best.orientation.along });
       best.shelf.remaining -= best.addWidth;
       best.shelf.height = Math.max(best.shelf.height, best.orientation.length);
     } else {
-      shelves.push({ height: freshOrientation.length, remaining: rollWidth - freshOrientation.cross, pieces: [{ ...p, cross: freshOrientation.cross, length: freshOrientation.length }] });
+      shelves.push({ height: freshOrientation.length, remaining: rollWidth - freshOrientation.cross, pieces: [{ ...p, cross: freshOrientation.cross, length: freshOrientation.length, across: freshOrientation.across, along: freshOrientation.along }] });
     }
   });
 
@@ -648,35 +648,59 @@ function RollView({ roll, rollNumber, rollWidth, cutMarks, onToggleCut, selected
                 {shelf.pieces.map((p, pi) => {
                   const isCut = !!cutMarks[p.id];
                   const isSelected = p.id === selectedId;
+                  const leftover = shelf.height - p.length;
+                  const across = p.across ?? p.width;
+                  const along = p.along ?? p.height;
                   return (
                     <div
                       key={p.id}
-                      onClick={(e) => { e.stopPropagation(); onToggleCut(p.id); onSelect(p.id); }}
-                      title={`${p.label}: ${p.width.toFixed(1)}\u00d7${p.height.toFixed(1)}"`}
-                      style={{
-                        position: "relative",
-                        width: Math.max(p.cross * scale, 4),
-                        flexShrink: 0,
-                        height: "100%",
-                        cursor: "pointer",
-                        background: isCut ? "#e5e7eb" : p.isSplice ? "#fff4d6" : pi % 2 === 0 ? "#e6fffe" : "#d4f7f6",
-                        borderRight: "1px solid #999",
-                        boxShadow: isSelected ? `inset 0 0 0 3px ${TEAL_DEEP}` : p.isSplice ? "inset 0 0 0 2px #f59e0b" : "none",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontSize: Math.min(8 + zoom * 2, 15),
-                        textAlign: "center",
-                        color: isCut ? "#9ca3af" : GRAPHITE,
-                        overflow: "hidden",
-                      }}
+                      style={{ width: Math.max(p.cross * scale, 4), flexShrink: 0, height: "100%", display: "flex", flexDirection: "column", borderRight: "1px solid #999" }}
                     >
-                      {p.width.toFixed(0)}&times;{p.height.toFixed(0)}
-                      {isCut && (
-                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
-                          <line x1="0" y1="0" x2="100" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
-                          <line x1="100" y1="0" x2="0" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
-                        </svg>
+                      <div
+                        onClick={(e) => { e.stopPropagation(); onToggleCut(p.id); onSelect(p.id); }}
+                        title={`${p.label}: ${p.width.toFixed(1)}\u00d7${p.height.toFixed(1)}"`}
+                        style={{
+                          position: "relative",
+                          boxSizing: "border-box",
+                          height: Math.min(p.length, shelf.height) * scale,
+                          flex: leftover > 0.5 ? "0 0 auto" : "1 1 auto",
+                          cursor: "pointer",
+                          border: "1px solid #9ca3af",
+                          background: isCut ? "#e5e7eb" : p.isSplice ? "#fff4d6" : pi % 2 === 0 ? "#e6fffe" : "#d4f7f6",
+                          boxShadow: isSelected ? `inset 0 0 0 3px ${TEAL_DEEP}` : p.isSplice ? "inset 0 0 0 2px #f59e0b" : "none",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: Math.min(8 + zoom * 2, 15),
+                          textAlign: "center",
+                          color: isCut ? "#9ca3af" : GRAPHITE,
+                          overflow: "hidden",
+                        }}
+                      >
+                        {across.toFixed(0)}&times;{along.toFixed(0)}
+                        {isCut && (
+                          <svg viewBox="0 0 100 100" preserveAspectRatio="none" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
+                            <line x1="0" y1="0" x2="100" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+                            <line x1="100" y1="0" x2="0" y2="100" stroke="#dc2626" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+                          </svg>
+                        )}
+                      </div>
+                      {leftover > 0.5 && (
+                        <div
+                          title={`${leftover.toFixed(1)}" of film left under this piece`}
+                          style={{
+                            flex: "1 1 auto",
+                            background: "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 5px, #e5e7eb 5px, #e5e7eb 10px)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            fontSize: 8,
+                            color: "#9ca3af",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {leftover * scale >= 12 && p.cross * scale >= 30 ? `${leftover.toFixed(0)}"` : ""}
+                        </div>
                       )}
                     </div>
                   );
@@ -1470,12 +1494,13 @@ export default function App() {
   // Shared summary used by both the PDF export and the email body, so the two
   // always match and totals never drift.
   const buildQuoteSummary = () => {
-    // Travel is folded into the film prices on the quote. Spreading it across
-    // every film / room / floor figure in proportion means all of those still
-    // add up to the "Materials & Labor" line the client sees.
     const materials = computed.grandTotal;
-    const travelFactor = materials > 0 ? 1 + travelTotal / materials : 1;
     const round2 = (n) => Math.round(n * 100) / 100;
+    // 36 -> "36", 36.5 -> "36.5" (no stray trailing zeros on the quote)
+    const fmtIn = (v) => {
+      const n = parseFloat(v) || 0;
+      return Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+    };
 
     const floorGroups = floors
       .filter((fl) => !fl.hidden)
@@ -1485,7 +1510,9 @@ export default function App() {
           .map((r) => {
             let sqft = 0, total = 0;
             const films = {};
-            r.windows.filter((w) => !w.hidden).forEach((w) => {
+            const windows = [];
+            r.windows.forEach((w, wi) => {
+              if (w.hidden) return;
               const ws = sqftOf(w);
               const rate = filmPresets.find((f) => f.id === w.film)?.rate || 0;
               sqft += ws;
@@ -1494,12 +1521,31 @@ export default function App() {
                 const g = filmGroupOf(w, filmPresets);
                 films[g.key] = films[g.key] || { label: g.label, total: 0 };
                 films[g.key].total += ws * rate;
+                const addOns = (w.addOns || [])
+                  .filter((a) => a && (a.name || "").trim())
+                  .map((a) => {
+                    const q = parseFloat(a.qty) || 0;
+                    let qtyText = "";
+                    if (a.unit === "linear_ft" && q > 0) qtyText = `${fmtIn(q)} ft`;
+                    else if (a.unit === "sqft" && q > 0) qtyText = `${fmtIn(q)} sq ft`;
+                    else if (a.unit === "flat" && q > 1) qtyText = `x${fmtIn(q)}`;
+                    return { name: a.name, qtyText, total: addOnLineTotal(a) };
+                  });
+                windows.push({
+                  name: w.name ? w.name : `Window ${wi + 1}`,
+                  size: `${fmtIn(w.width)}" x ${fmtIn(w.length)}"`,
+                  qty: parseInt(w.qty) || 0,
+                  sqft: ws,
+                  film: g.label,
+                  notes: (w.notes || "").trim(),
+                  addOns,
+                });
               }
             });
             const filmLines = Object.values(films)
-              .map((f) => ({ label: f.label, total: f.total * travelFactor }))
+              .map((f) => ({ label: f.label, total: f.total }))
               .sort((x, y) => y.total - x.total);
-            return { roomName: r.name, sqft, total: total * travelFactor, filmLines };
+            return { roomName: r.name, sqft, total, filmLines, windows };
           })
           .filter((r) => r.sqft > 0);
         const floorSqft = rooms.reduce((sum, r) => sum + r.sqft, 0);
@@ -1508,13 +1554,13 @@ export default function App() {
       })
       .filter((fg) => fg.rooms.length > 0);
 
-    // Whole-project price per film, rounded to cents with any leftover cent
-    // put on the biggest line so the lines add up exactly to Materials & Labor.
+    // Whole-project price per film, rounded to cents with any leftover cent put
+    // on the biggest line so the lines add up exactly to Materials & Labor.
     const priceFilmLines = Object.values(computed.byFilmName)
-      .map((f) => ({ label: f.label, total: round2(f.total * travelFactor) }))
+      .map((f) => ({ label: f.label, total: round2(f.total) }))
       .sort((x, y) => y.total - x.total);
     if (priceFilmLines.length > 0) {
-      const diff = round2(round2(materials + travelTotal) - priceFilmLines.reduce((sum, f) => sum + f.total, 0));
+      const diff = round2(round2(materials) - priceFilmLines.reduce((sum, f) => sum + f.total, 0));
       if (diff !== 0 && Math.abs(diff) < 0.5) priceFilmLines[0].total = round2(priceFilmLines[0].total + diff);
     }
 
@@ -1536,7 +1582,6 @@ export default function App() {
       addonsTotal: addOnsTotal,
       windowAddonsTotal: computed.windowAddOnsTotal,
       travelTotal,
-      materialsPlusTravel: computed.grandTotal + travelTotal,
       subtotal,
       discountLabel: discountAmount > 0 ? (discountType === "percent" ? `Discount (${parseFloat(discountValue) || 0}%)` : "Discount") : "",
       discountAmount,
@@ -1622,43 +1667,98 @@ export default function App() {
     };
 
     sectionTitle("Breakdown by Floor & Room");
+    // Columns: name | size x qty | area | price
+    const COL_SIZE = 100;
+    const COL_AREA = 160;
+    const fit = (text, maxW) => {
+      let t = String(text);
+      if (doc.getTextWidth(t) <= maxW) return t;
+      while (t.length > 1 && doc.getTextWidth(`${t}...`) > maxW) t = t.slice(0, -1);
+      return `${t}...`;
+    };
+    doc.setFont(undefined, "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(140, 140, 140);
+    doc.text("Floor / room / window", 14, y);
+    doc.text("Size x Qty", COL_SIZE, y);
+    doc.text("Area", COL_AREA, y, { align: "right" });
+    doc.text("Total", pageWidth - 14, y, { align: "right" });
+    y += 2;
+    doc.setDrawColor(225, 225, 225);
+    doc.line(14, y, pageWidth - 14, y);
+    y += 5;
     s.floorGroups.forEach((fg) => {
-      ensure(22);
+      ensure(24);
       doc.setFont(undefined, "bold");
       doc.setTextColor(20, 20, 20);
       doc.setFontSize(10);
       doc.text(fg.floorName, 14, y);
+      doc.text(`${fg.floorSqft.toFixed(1)} sq ft`, COL_AREA, y, { align: "right" });
       doc.text(money(fg.floorTotal), pageWidth - 14, y, { align: "right" });
       y += 6;
-      doc.setFont(undefined, "normal");
       fg.rooms.forEach((rl) => {
-        ensure(18);
+        ensure(24);
+        doc.setFont(undefined, "bold");
         doc.setFontSize(10);
         doc.setTextColor(60, 60, 60);
         doc.text(rl.roomName, 20, y);
+        doc.text(`${rl.sqft.toFixed(1)} sq ft`, COL_AREA, y, { align: "right" });
         doc.text(money(rl.total), pageWidth - 14, y, { align: "right" });
         y += 5;
+        if (rl.filmLines.length === 1) {
+          doc.setFont(undefined, "normal");
+          doc.setFontSize(8.5);
+          doc.setTextColor(130, 130, 130);
+          doc.text(`Film: ${rl.filmLines[0].label}`, 26, y);
+          y += 4.8;
+        }
+        rl.windows.forEach((win) => {
+          ensure(7);
+          doc.setFont(undefined, "normal");
+          doc.setFontSize(8.5);
+          doc.setTextColor(100, 100, 100);
+          const label = rl.filmLines.length > 1 ? `${win.name} (${win.film})` : win.name;
+          doc.text(fit(label, COL_SIZE - 26 - 3), 26, y);
+          doc.text(`${win.size}  x${win.qty}`, COL_SIZE, y);
+          doc.text(`${win.sqft.toFixed(1)} sq ft`, COL_AREA, y, { align: "right" });
+          y += 4.8;
+          // Add-ons attached to this window
+          win.addOns.forEach((a) => {
+            ensure(6);
+            doc.setFontSize(8);
+            doc.setTextColor(110, 110, 110);
+            doc.text(fit(`+ ${a.name}${a.qtyText ? ` (${a.qtyText})` : ""}`, COL_AREA - 32), 32, y);
+            doc.text(money(a.total), pageWidth - 14, y, { align: "right" });
+            y += 4.2;
+          });
+          // Window notes, wrapped
+          if (win.notes) {
+            doc.setFontSize(8);
+            doc.setFont(undefined, "italic");
+            doc.setTextColor(110, 110, 110);
+            doc.splitTextToSize(`Note: ${win.notes}`, pageWidth - 14 - 32).forEach((ln) => {
+              ensure(6);
+              doc.text(ln, 32, y);
+              y += 4.2;
+            });
+            doc.setFont(undefined, "normal");
+          }
+          doc.setFontSize(8.5);
+        });
         if (rl.filmLines.length > 1) {
           // Several films in one room: show what each one costs.
+          y += 0.8;
           rl.filmLines.forEach((fl) => {
             ensure(6);
+            doc.setFont(undefined, "normal");
             doc.setFontSize(8.5);
             doc.setTextColor(130, 130, 130);
-            doc.text(fl.label, 26, y);
+            doc.text(`${fl.label} (room total)`, 26, y);
             doc.text(money(fl.total), pageWidth - 14, y, { align: "right" });
             y += 4.8;
           });
-          doc.setFontSize(10);
-          y += 1.5;
-        } else if (rl.filmLines.length === 1) {
-          doc.setFontSize(8.5);
-          doc.setTextColor(130, 130, 130);
-          doc.text(`Film: ${rl.filmLines[0].label}`, 20, y);
-          doc.setFontSize(10);
-          y += 5.5;
-        } else {
-          y += 2.5;
         }
+        y += 2.5;
       });
       y += 2;
     });
@@ -1704,7 +1804,8 @@ export default function App() {
       doc.text(value, pageWidth - 14, y, { align: "right" });
       y += 6;
     };
-    totalsRow("Materials & Labor", money(s.materialsPlusTravel));
+    totalsRow("Materials & Labor", money(s.materialsTotal));
+    if (s.travelTotal > 0) totalsRow("Travel", money(s.travelTotal));
     if (s.addonsTotal > 0) totalsRow("Add-Ons (Whole Job)", money(s.addonsTotal));
     if (s.windowAddonsTotal > 0) totalsRow("Add-Ons (Per Window)", money(s.windowAddonsTotal));
     totalsRow("Subtotal", money(s.subtotal));
@@ -1737,11 +1838,17 @@ export default function App() {
     lines.push("");
     lines.push("Breakdown by Floor & Room:");
     s.floorGroups.forEach((fg) => {
-      lines.push(`${fg.floorName} — ${money(fg.floorTotal)}`);
+      lines.push(`${fg.floorName} — ${fg.floorSqft.toFixed(1)} sq ft — ${money(fg.floorTotal)}`);
       fg.rooms.forEach((rl) => {
-        lines.push(`  ${rl.roomName} — ${money(rl.total)}`);
-        if (rl.filmLines.length > 1) rl.filmLines.forEach((f) => lines.push(`    ${f.label} — ${money(f.total)}`));
-        else if (rl.filmLines.length === 1) lines.push(`    Film: ${rl.filmLines[0].label}`);
+        lines.push(`  ${rl.roomName} — ${rl.sqft.toFixed(1)} sq ft — ${money(rl.total)}`);
+        if (rl.filmLines.length === 1) lines.push(`    Film: ${rl.filmLines[0].label}`);
+        rl.windows.forEach((win) => {
+          const label = rl.filmLines.length > 1 ? `${win.name} (${win.film})` : win.name;
+          lines.push(`    ${label} — ${win.size} x${win.qty} — ${win.sqft.toFixed(1)} sq ft`);
+          win.addOns.forEach((a) => lines.push(`      + ${a.name}${a.qtyText ? ` (${a.qtyText})` : ""} — ${money(a.total)}`));
+          if (win.notes) lines.push(`      Note: ${win.notes}`);
+        });
+        if (rl.filmLines.length > 1) rl.filmLines.forEach((f) => lines.push(`    ${f.label} (room total) — ${money(f.total)}`));
       });
     });
     lines.push(`Total area: ${s.grandSqft.toFixed(1)} sq ft`);
@@ -1760,7 +1867,8 @@ export default function App() {
       }
     }
     lines.push("");
-    lines.push(`Materials & Labor: ${money(s.materialsPlusTravel)}`);
+    lines.push(`Materials & Labor: ${money(s.materialsTotal)}`);
+    if (s.travelTotal > 0) lines.push(`Travel: ${money(s.travelTotal)}`);
     if (s.addonsTotal > 0) lines.push(`Add-Ons (Whole Job): ${money(s.addonsTotal)}`);
     if (s.windowAddonsTotal > 0) lines.push(`Add-Ons (Per Window): ${money(s.windowAddonsTotal)}`);
     lines.push(`Subtotal: ${money(s.subtotal)}`);
