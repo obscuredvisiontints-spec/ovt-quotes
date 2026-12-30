@@ -10,5 +10,139 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
+    <!-- One-time helper: packs every saved quote (and its photos) into one file for the OVT CRM. -->
+    <script>
+      (function () {
+        function keys() {
+          try { return Object.keys(localStorage).filter(function (k) { return k.indexOf("roomquote:") === 0; }); }
+          catch (e) { return []; }
+        }
+        function read(k) {
+          try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; }
+        }
+        function photos() {
+          return new Promise(function (resolve) {
+            if (!window.indexedDB) return resolve([]);
+            var req = indexedDB.open("ovt-photos");
+            req.onupgradeneeded = function () {
+              var s = req.result.createObjectStore("photos", { keyPath: "id" });
+              s.createIndex("albumId", "albumId", { unique: false });
+            };
+            req.onerror = function () { resolve(null); };
+            req.onsuccess = function () {
+              var db = req.result;
+              try {
+                var all = db.transaction("photos", "readonly").objectStore("photos").getAll();
+                all.onsuccess = function () { db.close(); resolve(all.result || []); };
+                all.onerror = function () { db.close(); resolve(null); };
+              } catch (e) { db.close(); resolve(null); }
+            };
+          });
+        }
+        function dataUrl(blob) {
+          return new Promise(function (resolve) {
+            var r = new FileReader();
+            r.onload = function () { resolve(r.result); };
+            r.onerror = function () { resolve(null); };
+            try { r.readAsDataURL(blob); } catch (e) { resolve(null); }
+          });
+        }
+        async function pack() {
+          var quotes = keys().map(read).filter(Boolean);
+          var rows = await photos();
+          var out = [];
+          var missed = rows === null;
+          for (var i = 0; rows && i < rows.length; i++) {
+            var data = await dataUrl(rows[i].full);
+            if (data) out.push({ id: rows[i].id, albumId: rows[i].albumId, addedAt: rows[i].addedAt, data: data });
+            else missed = true;
+          }
+          return {
+            app: "ovt-quotes", version: 1, exportedAt: Date.now(), quotes: quotes,
+            filmPrices: read("pricelist:film"), addOnPrices: read("pricelist:addons"),
+            businessInfo: read("business-info"), photos: out, missed: missed,
+          };
+        }
+
+        function el(tag, style, text) {
+          var n = document.createElement(tag);
+          n.style.cssText = style || "";
+          if (text) n.textContent = text;
+          return n;
+        }
+        var BTN = "display:block;width:100%;margin-top:10px;padding:13px;border:0;border-radius:8px;font:600 15px system-ui,sans-serif;cursor:pointer;";
+
+        function start() {
+          var open = el("button", "position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:99999;padding:12px 16px;border:2px solid #fff;border-radius:999px;background:#00918f;color:#fff;font:700 14px system-ui,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.35);cursor:pointer;");
+          function count() { open.textContent = "Export all quotes (" + keys().length + ")"; }
+          count();
+          setInterval(count, 2000);
+          open.onclick = show;
+          document.body.appendChild(open);
+        }
+
+        async function show() {
+          var shade = el("div", "position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:16px;");
+          var box = el("div", "width:100%;max-width:340px;background:#fff;color:#0B0F0F;border-radius:14px;padding:18px;font:15px system-ui,sans-serif;");
+          var head = el("div", "font-weight:800;font-size:17px;", "Packing your quotes…");
+          var note = el("div", "margin-top:6px;color:#555;line-height:1.4;");
+          box.appendChild(head);
+          box.appendChild(note);
+          shade.appendChild(box);
+          document.body.appendChild(shade);
+          function button(label, look, fn) {
+            var b = el("button", BTN + look, label);
+            b.onclick = fn;
+            box.appendChild(b);
+          }
+          function close() { shade.remove(); }
+          var PLAIN = "background:#eef0f0;color:#0B0F0F;";
+          var pkg;
+          try { pkg = await pack(); }
+          catch (e) {
+            head.textContent = "That didn't work";
+            note.textContent = String(e && e.message || e);
+            button("Close", PLAIN, close);
+            return;
+          }
+          if (!pkg.quotes.length) {
+            head.textContent = "No saved quotes here";
+            note.textContent = "They're saved on the phone or computer where you made them. Open this app there.";
+            button("Close", PLAIN, close);
+            return;
+          }
+          var text = JSON.stringify(pkg);
+          var name = "ovt-quotes-export.txt";
+          head.textContent = pkg.quotes.length + " quotes, " + pkg.photos.length + " photos";
+          note.textContent = (pkg.missed ? "Some photos couldn't be read. " : "") + "Save the file, then choose it in your CRM under Setup.";
+          var file = null;
+          try { file = new File([text], name, { type: "text/plain" }); } catch (e) {}
+          if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+            button("Save or send the file", "background:#00918f;color:#fff;", function () {
+              navigator.share({ files: [file] }).catch(function () {});
+            });
+          }
+          button("Download the file", "background:#0B0F0F;color:#fff;", function () {
+            var a = document.createElement("a");
+            a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          });
+          button("Copy as text (no photos)", PLAIN, function () {
+            var lean = JSON.stringify(Object.assign({}, pkg, { photos: [] }));
+            navigator.clipboard.writeText(lean).then(
+              function () { note.textContent = "Copied. Paste it in your CRM under Setup."; },
+              function () { note.textContent = "Couldn't copy. Use the file instead."; }
+            );
+          });
+          button("Close", PLAIN, close);
+        }
+
+        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+        else start();
+      })();
+    </script>
   </body>
 </html>
